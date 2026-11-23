@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { groundColor, groundThickness, robotWorldTransform, sceneObjectKey, transform } from './scene.js';
 
 // Convert Three.js (-Z forward, +Y up) to the sensor frame (+X forward, +Z up).
 const sensorBasis = new THREE.Matrix4().makeBasis(
@@ -8,9 +9,13 @@ const viewDirections = {
   front: [1, 0, 0], side: [0, -1, 0], top: [0, -0.00001, 1], perspective: [0.72, -1.45, 0.83],
 };
 
-function transform(position, rotation) {
-  const matrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...rotation, 'ZYX'));
-  return matrix.setPosition(new THREE.Vector3(...position));
+function partGeometry(part) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(part.vertices.flat(), 3));
+  geometry.setIndex(part.faces.flat());
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  return geometry;
 }
 
 export function jointCoordinate(joint, joints, reference, motion = {}, seen = new Set()) {
@@ -22,7 +27,7 @@ export function jointCoordinate(joint, joints, reference, motion = {}, seen = ne
 }
 
 export class Viewer {
-  constructor(host, stage, onPick, cameraScreen, onNavigate) {
+  constructor(host, stage, onPick, cameraScreen, onNavigate, onScenePick) {
     this.host = host;
     this.stage = stage;
     this.cameraScreen = cameraScreen;
@@ -68,12 +73,15 @@ export class Viewer {
     this.grid.position.z = -0.0004;
     this.scene.add(this.grid);
     this.model = new THREE.Group();
+    this.environment = new THREE.Group();
+    this.environment.visible = false;
+    this.environmentItems = new Map();
     this.overlay = new THREE.Group();
     this.collisionOverlay = new THREE.Group();
     this.collisionMaterial = new THREE.MeshBasicMaterial({
       color: '#ffb66b', opacity: 0.22, transparent: true, depthWrite: false, side: THREE.DoubleSide,
     });
-    this.scene.add(this.model, this.overlay, this.collisionOverlay);
+    this.scene.add(this.model, this.environment, this.overlay, this.collisionOverlay);
     this.meshes = new Map();
     this.collisionGroups = new Map();
     this.onPick = onPick;
@@ -92,8 +100,12 @@ export class Viewer {
         -(event.clientY - bounds.top) / bounds.height * 2 + 1);
       const ray = new THREE.Raycaster();
       ray.setFromCamera(mouse, this.camera);
-      const hit = ray.intersectObjects([...this.meshes.values()].filter(mesh => mesh.visible), false)[0];
-      if (hit) this.onPick(hit.object.userData.id, event.shiftKey || event.ctrlKey);
+      const targets = [...this.meshes.values()].filter(mesh => mesh.visible);
+      if (this.environment.visible) targets.push(...this.environment.children);
+      const hit = ray.intersectObjects(targets, this.environment.visible)[0];
+      if (!hit) return;
+      if (this.environment.visible) onScenePick(hit.object.userData.sceneKey ?? 'robot');
+      else this.onPick(hit.object.userData.id, event.shiftKey || event.ctrlKey);
     });
 
     const observer = new ResizeObserver(() => this.resize());
@@ -155,6 +167,7 @@ export class Viewer {
 
   load(parts) {
     this.setCollisionGeometry({});
+    for (const [id, { object }] of this.environmentItems) this.removeEnvironmentItem(id, object);
     for (const mesh of this.meshes.values()) {
       mesh.geometry.dispose();
       mesh.material.dispose();
@@ -162,14 +175,9 @@ export class Viewer {
     this.meshes.clear();
     this.model.clear();
     for (const part of Object.values(parts)) {
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(part.vertices.flat(), 3));
-      geometry.setIndex(part.faces.flat());
-      geometry.computeVertexNormals();
-      geometry.computeBoundingBox();
       const material = new THREE.MeshStandardMaterial({ color: part.color, metalness: 0.32, roughness: 0.38,
         side: THREE.DoubleSide });
-      const mesh = new THREE.Mesh(geometry, material);
+      const mesh = new THREE.Mesh(partGeometry(part), material);
       mesh.matrixAutoUpdate = false;
       mesh.userData = { id: part.id, part };
       this.meshes.set(part.id, mesh);
@@ -180,7 +188,8 @@ export class Viewer {
   sync(project, view) {
     const assignment = new Map();
     for (const link of project.links) for (const part of link.parts) assignment.set(part, link.id);
-    const world = transform(project.world_origin, project.world_rpy);
+    const world = robotWorldTransform(project, view.scene);
+    this.setEnvironment(view.scene, view.sceneSelection, view.sceneAssets);
     const incoming = new Map(project.joints.map(joint => [joint.child, joint]));
     const joints = new Map(project.joints.map(joint => [joint.id, joint]));
     const selectedJoint = view.kind === 'joints' ? joints.get(view.id) : null;
@@ -327,11 +336,80 @@ export class Viewer {
     this.overlay.clear();
   }
 
+  removeEnvironmentItem(id, object) {
+    object.traverse(mesh => {
+      mesh.geometry?.dispose();
+      mesh.material?.dispose();
+    });
+    this.environment.remove(object);
+    this.environmentItems.delete(id);
+  }
+
+  environmentItem(id, item, asset) {
+    const mesh = (geometry, color) => {
+      const material = new THREE.MeshStandardMaterial({ color, roughness: 0.85, emissive: '#52dcc4' });
+      const node = new THREE.Mesh(geometry, material);
+      node.userData.sceneKey = id;
+      return node;
+    };
+    if (item.shape === 'urdf') {
+      const group = new THREE.Group();
+      const parts = asset?.parts ?? [];
+      const visual = parts.filter(part => part.visual);
+      for (const part of visual.length ? visual : parts) group.add(mesh(partGeometry(part), part.color));
+      return group;
+    }
+    let geometry;
+    if (item.shape === 'box') geometry = new THREE.BoxGeometry(...item.size);
+    else if (item.shape === 'sphere') geometry = new THREE.SphereGeometry(item.size[0], 32, 16);
+    else {
+      const [radius, height] = item.size;
+      geometry = new THREE.CylinderGeometry(radius, radius, height, 32).rotateX(Math.PI / 2);
+    }
+    return mesh(geometry, item.color);
+  }
+
+  setEnvironment(scene, selection, assets = {}) {
+    this.environment.visible = Boolean(scene);
+    if (!scene) return;
+    const items = new Map(scene.objects.map(item => [sceneObjectKey(item.id), item]));
+    if (scene.ground) {
+      this.grid.scale.set(scene.ground_size[0] / 4, 1, scene.ground_size[1] / 4);
+      this.grid.position.set(0, 0, 0.001);
+      items.set('ground', { shape: 'box', size: [...scene.ground_size, groundThickness],
+        origin: [0, 0, -groundThickness / 2], rpy: [0, 0, 0], color: groundColor });
+    }
+    for (const [id, { object }] of this.environmentItems) {
+      if (!items.has(id)) this.removeEnvironmentItem(id, object);
+    }
+    for (const [id, item] of items) {
+      const asset = assets[item.asset];
+      const key = item.shape === 'urdf' ? asset : JSON.stringify([item.shape, item.size, item.color]);
+      let rendered = this.environmentItems.get(id);
+      if (!rendered || rendered.key !== key) {
+        if (rendered) this.removeEnvironmentItem(id, rendered.object);
+        rendered = { key, object: this.environmentItem(id, item, asset) };
+        this.environmentItems.set(id, rendered);
+        this.environment.add(rendered.object);
+      }
+      rendered.object.position.set(...item.origin);
+      rendered.object.rotation.set(...item.rpy, 'ZYX');
+      rendered.object.traverse(mesh => {
+        if (mesh.material) mesh.material.emissiveIntensity = id === selection ? 0.24 : 0;
+      });
+    }
+  }
+
   fit(view) {
     this.scene.updateMatrixWorld(true);
     const bounds = new THREE.Box3();
     for (const mesh of this.meshes.values()) {
       if (mesh.visible) bounds.union(mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld));
+    }
+    if (this.environment.visible) {
+      for (const [id, { object }] of this.environmentItems) {
+        if (id !== 'ground') bounds.expandByObject(object);
+      }
     }
     if (bounds.isEmpty()) return;
     const center = bounds.getCenter(new THREE.Vector3());
@@ -366,8 +444,10 @@ export class Viewer {
     this.controls.minDistance = radius * 0.05;
     this.controls.maxDistance = Math.max(distance * 2, radius * 24);
     const extent = Math.max(size.x, size.y, size.z, 0.01);
-    this.grid.scale.setScalar(extent * 1.75);
-    this.grid.position.set(center.x, center.y, bounds.min.z - extent * 0.003);
+    if (!this.environment.visible || !this.environmentItems.has('ground')) {
+      this.grid.scale.setScalar(extent * 1.75);
+      this.grid.position.set(center.x, center.y, this.environment.visible ? 0.001 : bounds.min.z - extent * 0.003);
+    }
     this.scene.fog.density = 0.035 / radius;
     this.controls.update();
     this.controls.enableDamping = damping;

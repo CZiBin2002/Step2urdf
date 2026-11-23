@@ -7,7 +7,10 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     share = Path(__file__).parent.parent
-    description = (share / "urdf" / "robot.urdf").read_text(encoding="utf-8")
+    urdf = share / "urdf" / "scene.urdf"
+    if not urdf.is_file():
+        urdf = share / "urdf" / "robot.urdf"
+    description = urdf.read_text(encoding="utf-8")
     return LaunchDescription([
         Node(package="robot_state_publisher", executable="robot_state_publisher",
              parameters=[{"robot_description": ParameterValue(description, value_type=str)}]),

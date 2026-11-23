@@ -5,12 +5,13 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 import pytest
+import trimesh
 
 from workbench import server
 from workbench.demo import demo
 from workbench.exporters import export_zip, inspect_export
 from workbench.importers import import_model
-from workbench.model import Camera, Imu, Mimic
+from workbench.model import Camera, Imu, Mimic, SceneObject, ScenePose, SimulationScene
 from tests.test_collisions import fixture
 
 
@@ -96,6 +97,59 @@ def test_ros2_check_rejects_default_zero_missing_collision_and_computed_inertia(
     assert any("惯量无效" in error for error in errors)
 
 
+@pytest.mark.parametrize(("demo_name", "ground"), [("arm", False), ("rover", True)])
+def test_scene_exports_matching_world_and_rviz_layout_and_roundtrips(tmp_path, demo_name, ground):
+    parts, project = demo(demo_name)
+    model_spawn = project.links[0].origin
+    project.scene = SimulationScene(
+        ground=ground, ground_size=(8, 6), spawn=ScenePose(origin=(1.5, -0.6, 0.4), rpy=(0, 0, 0.8)),
+        objects=[
+            SceneObject(id="wall", name="wall", shape="box", size=(0.2, 2, 1), color="#5c7689",
+                        origin=(2, 0, 0.5), rpy=(0, 0, 0.4)),
+            SceneObject(id="column", name="wall", shape="cylinder", size=(0.2, 0.5), color="#458fa0"),
+            SceneObject(id="ball", name="ball", shape="sphere", size=(0.15,), color="#b67196"),
+        ],
+    )
+    package = project.name.lower() + "_description"
+    with ZipFile(BytesIO(export_zip(project, parts, ["ros2"]))) as archive:
+        def read(path):
+            return archive.read(f"{package}/{path}")
+
+        world = ET.fromstring(read("worlds/workbench.sdf")).find("world")
+        assert world.get("name") == "step2urdf"
+        assert (world.find("model[@name='ground']") is not None) == ground
+        if ground:
+            assert world.findtext("model[@name='ground']/pose") == "0 0 -0.05 0 0 0"
+            assert world.findtext("model[@name='ground']/link/collision/geometry/box/size") == "8 6 0.1"
+        wall = world.find("model[@name='scene_wall']")
+        assert wall.findtext("static") == "true"
+        assert wall.findtext("pose") == "2 0 0.5 0 0 0.4"
+        assert wall.findtext("link/collision/geometry/box/size") == "0.2 2 1"
+        assert world.findtext("model[@name='scene_wall_2']/link/collision/geometry/cylinder/radius") == "0.2"
+        assert world.findtext("model[@name='scene_ball']/link/collision/geometry/sphere/radius") == "0.15"
+
+        robot = ET.fromstring(read("urdf/robot.urdf"))
+        layout = ET.fromstring(read("urdf/scene.urdf"))
+        assert robot.find("link[@name='scene_wall']") is None
+        assert layout.find("link[@name='scene_wall']/collision/geometry/box").get("size") == "0.2 2 1"
+        assert layout.find("joint[@name='scene_wall_mount']/origin").get("rpy") == "0 0 0.4"
+        assert layout.find("joint[@name='scene_wall_mount']/parent").get("link") == "world"
+        mount = "world_fixed" if project.fixed_base else "scene_robot_mount"
+        assert layout.find(f"joint[@name='{mount}']/origin").get("xyz") == "1.5 -0.6 0.4"
+        metadata = json.loads(read("config/simulation.json"))
+        if project.fixed_base:
+            assert robot.find("joint[@name='world_fixed']/origin").get("xyz") == "1.5 -0.6 0.4"
+            assert metadata["spawn_pose"] == [0] * 6
+        else:
+            assert robot.find("link[@name='world']") is None
+            assert metadata["spawn_pose"] == pytest.approx([1.5, -0.6, 0.4, 0, 0, 0.8])
+        archive.extractall(tmp_path)
+    _, imported = import_model(tmp_path / package / "urdf/robot.urdf", list(tmp_path.rglob("*.*")))
+    assert imported.scene == project.scene
+    assert imported.world_origin == pytest.approx(model_spawn)
+    assert imported.fixed_base == project.fixed_base
+
+
 def test_validate_and_download_reuse_the_same_ros2_package(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "CACHE", tmp_path)
     parts, project = demo("rover")
@@ -120,3 +174,81 @@ def test_validate_and_download_reuse_the_same_ros2_package(tmp_path, monkeypatch
         request["merge"] = True
         assert client.post(path + "/export", json=request).status_code == 200
         assert len(calls) == 2
+
+
+def test_import_urdf_scenery_preserves_resources_roles_and_world_pose(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "CACHE", tmp_path)
+    contents = BytesIO()
+    with ZipFile(contents, "w") as archive:
+        archive.writestr("fixture/urdf/workcell.urdf", """<robot name="workcell">
+          <link name="world"/>
+          <link name="fixture">
+            <collision><geometry><box size="1 1 0.2"/></geometry></collision>
+          </link>
+          <link name="tool">
+            <visual>
+              <origin xyz="0.1 0 0"/>
+              <geometry><mesh filename="package://fixture/meshes/tool.stl" scale="2 1 1"/></geometry>
+              <material name="grey"><color rgba="0.4 0.5 0.6 1"/></material>
+            </visual>
+          </link>
+          <joint name="mount" type="fixed">
+            <parent link="world"/><child link="fixture"/><origin xyz="1 2 0.2"/>
+          </joint>
+          <joint name="tool_mount" type="fixed">
+            <parent link="fixture"/><child link="tool"/><origin xyz="0.6 0 0"/>
+          </joint>
+        </robot>""")
+        archive.writestr("fixture/meshes/tool.stl", trimesh.creation.box(extents=(0.2, 0.4, 0.6)).export(file_type="stl"))
+
+    with TestClient(server.app) as client:
+        created = client.post("/api/demo/rover").json()
+        url = f"/api/projects/{created['id']}"
+        upload = client.post(url + "/scene-assets", files={"files": ("fixture.zip", contents.getvalue())})
+        assert upload.status_code == 200, upload.text
+        payload = upload.json()
+        item, asset = payload["item"], payload["asset"]
+        assert item["origin"] == [1, 2, 0.2]
+        assert item["shape"] == "urdf"
+        visual = next(part for part in asset["parts"] if part["visual"])
+        assert [minimum[0] for minimum in visual["bounds"]] == pytest.approx([0.5, 0.9])
+        item["origin"], item["rpy"] = [1.25, -0.8, 0.1], [0, 0, 1.2]
+        project = created["project"]
+        project["scene"] = {"ground": False, "objects": [
+            item, {"id": "barrier", "name": "barrier", "shape": "box", "size": [0.1, 2, 0.5], "color": "#538899"},
+        ]}
+        assert client.put(url, json=project).status_code == 200
+        saved = client.get(url).json()
+        assert saved["parts"] == created["parts"]
+        assert item["asset"] in saved["scene_assets"]
+        data = {"project": project, "formats": ["ros2"]}
+        assert not client.post(url + "/validate", json=data).json()["errors"]
+        exported = client.post(url + "/export", json=data)
+        assert exported.status_code == 200
+        with ZipFile(BytesIO(exported.content)) as archive:
+            package = "scout_4wd_description"
+            layout = ET.fromstring(archive.read(f"{package}/urdf/scene.urdf"))
+            mount = layout.find("joint[@name='scene_workcell_mount']/origin")
+            assert mount.attrib == {"xyz": "1.25 -0.8 0.1", "rpy": "0 0 1.2"}
+            node = layout.find("link[@name='scene_workcell']")
+            for role in ("visual", "collision"):
+                filename = node.find(f"{role}/geometry/mesh").get("filename")
+                assert filename.startswith(f"package://{package}/meshes/scene/")
+                assert archive.getinfo(filename.removeprefix("package://")).file_size > 84
+            world = ET.fromstring(archive.read(f"{package}/worlds/workbench.sdf")).find("world")
+            assert world.findtext("model[@name='scene_workcell']/pose") == "1.25 -0.8 0.1 0 0 1.2"
+            assert world.findtext("model[@name='scene_workcell']/static") == "true"
+            assert world.findtext("model[@name='scene_workcell']/link/visual/geometry/mesh/uri").startswith(f"model://{package}/")
+            layout_json = json.loads(archive.read(f"{package}/config/scene_layout.json"))
+            assert layout_json["frame_id"] == "world"
+            assert layout_json["objects"][0]["xyz"] == item["origin"]
+            assert layout_json["objects"][0]["source"] == "workcell.urdf"
+            assert layout_json["objects"][1]["shape"] == "box"
+
+        restored = client.post("/api/import", files={"files": ("workcell-scene.zip", exported.content)})
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["project"]["scene"]["objects"][0] == item
+        assert item["asset"] in restored.json()["scene_assets"]
+        backup = client.post("/api/import", files={"files": ("scout.cad2urdf.json", json.dumps(saved))})
+        assert backup.status_code == 200, backup.text
+        assert backup.json()["scene_assets"] == saved["scene_assets"]

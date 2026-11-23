@@ -7,6 +7,7 @@ import {
 
 import './style.css';
 import { Viewer, jointCoordinate } from './viewer.js';
+import { createScene, newSceneObject, robotSpawn, sceneObjectKey, sceneShapes } from './scene.js';
 import {
   absolutePose, jointReviewGroup, motionResultMatchesTarget, previewPoseRange, projectForMotionPreview,
   relativePose, requestedMotionDirection, reverseJointDirection,
@@ -36,6 +37,7 @@ let selection = { kind: 'links', id: null };
 let treeTab = 'links';
 let inspector = 'properties';
 let step = 'configure';
+let sceneSelection = 'robot';
 let chosenParts = new Set();
 let hidden = new Set();
 let hiddenLinks = new Set();
@@ -71,7 +73,7 @@ let exportOptions = { formats: ['urdf'], merge: false, simplify_urdf: false, tra
 const dialog = $('#dialog');
 let viewer;
 try {
-  viewer = new Viewer($('#canvasHost'), $('#modelStage'), selectPart, $('#cameraScreen'), markView);
+  viewer = new Viewer($('#canvasHost'), $('#modelStage'), selectPart, $('#cameraScreen'), markView, selectSceneItem);
 } catch {
   $('#viewMessage').textContent = '此设备无法初始化 WebGL，仍可编辑结构和导出模型。';
 }
@@ -179,6 +181,7 @@ function load(data) {
   treeTab = project.links.length ? 'links' : 'parts';
   inspector = 'properties';
   step = 'configure';
+  sceneSelection = 'robot';
   chosenParts = new Set();
   hidden = new Set();
   hiddenLinks = new Set();
@@ -205,9 +208,11 @@ function load(data) {
 }
 
 function syncPoseView() {
+  const scene = step === 'scene' ? currentScene() : null;
   viewer?.sync(project, {
-    kind: selection.kind, id: selection.id, parts: chosenParts, hidden, hiddenLinks,
-    pose, collisions, highlight: true,
+    kind: scene ? 'scene' : selection.kind, id: selection.id, parts: chosenParts,
+    hidden, hiddenLinks, pose: scene ? {} : pose, collisions, highlight: !scene,
+    scene, sceneSelection, sceneAssets: job.scene_assets,
   });
 }
 
@@ -343,6 +348,15 @@ function render() {
   $('#sourceLabel').textContent = job.source;
   $('#undo').disabled = !undo.length;
   $('#redo').disabled = !redo.length;
+  const inScene = step === 'scene';
+  $('#explorerTitle').textContent = inScene ? '场景物件' : '装配结构';
+  $('#search').closest('label').hidden = inScene;
+  $('#tree-tabs').hidden = inScene;
+  $('#inspector-tabs').hidden = inScene;
+  $('#resetPose').hidden = inScene;
+  const fitLabel = inScene ? '适配场景' : '适配全身';
+  $('#fit').title = fitLabel;
+  $('#fit').setAttribute('aria-label', fitLabel);
   for (const button of document.querySelectorAll('[data-step]')) button.classList.toggle('active', button.dataset.step === step);
   renderTree();
   renderInspector();
@@ -398,8 +412,57 @@ function treeDepth(id) {
   return Math.min(depth, 6);
 }
 
+function currentScene() {
+  return project.scene ?? createScene();
+}
+
+function editScene(mutate) {
+  edit(() => mutate(project.scene ??= createScene()));
+}
+
+function selectSceneItem(key) {
+  sceneSelection = key;
+  renderTree();
+  renderInspector();
+  syncPoseView();
+}
+
+function renderSceneTree() {
+  const scene = currentScene();
+  const items = [['robot', project.name, '机器人'], ['ground', '地面', scene.ground ? '已启用' : '已关闭'],
+    ...scene.objects.map(item => [sceneObjectKey(item.id), item.name, sceneShapes[item.shape]?.label ?? 'URDF'])];
+  if (!items.some(([key]) => key === sceneSelection)) sceneSelection = 'robot';
+  $('#tree').innerHTML = items.map(([key, name, label]) =>
+    '<div class="tree-row ' + (key === sceneSelection ? 'selected' : '') +
+    '"><button class="tree-select" data-scene-item="' + esc(key) + '" aria-pressed="' + (key === sceneSelection) +
+    '"><span class="tree-icon">' + icon(key === 'ground' ? 'layers-3' : 'box') + '</span><span class="tree-name">' +
+    esc(name) + '</span><span class="tree-tag">' + esc(label) + '</span></button></div>').join('');
+  $('#tree-actions').innerHTML = '<div class="scene-actions">' +
+    '<button class="button secondary wide" id="addSceneObject">' + icon('plus') + '添加物件</button>' +
+    '<button class="button secondary wide" id="importSceneAsset">' + icon('folder-open') + '导入 URDF 物件</button>' +
+    '<button class="button primary wide" id="exportScene">' + icon('download') + '导出 ROS 2 场景</button></div>';
+  $('#tree').querySelectorAll('[data-scene-item]').forEach(button => {
+    button.onclick = () => selectSceneItem(button.dataset.sceneItem);
+  });
+  $('#addSceneObject').onclick = () => {
+    formDialog('添加场景物件', select('形状', 'shape', 'box',
+      Object.entries(sceneShapes).map(([shape, config]) => [shape, config.label])), '添加', ({ shape }) => {
+      const scene = currentScene();
+      const name = uniqueName(sceneShapes[shape].label, scene.objects);
+      const item = newSceneObject(id(), shape, name, robotSpawn(project, scene), scene.objects);
+      sceneSelection = sceneObjectKey(item.id);
+      editScene(target => target.objects.push(item));
+      setView();
+    });
+  };
+  $('#importSceneAsset').onclick = openSceneAssetImport;
+  $('#exportScene').onclick = openExport;
+  paintIcons();
+}
+
 function renderTree() {
   if (!project) return;
+  if (step === 'scene') return renderSceneTree();
   for (const button of document.querySelectorAll('[data-tree]')) button.classList.toggle('active', button.dataset.tree === treeTab);
   const query = $('#search').value.trim().toLocaleLowerCase();
   const entries = treeTab === 'parts' ? Object.values(parts) : project[treeTab];
@@ -547,6 +610,7 @@ function renderInspector() {
   if (!project) return;
   for (const button of document.querySelectorAll('[data-inspect]')) button.classList.toggle('active', button.dataset.inspect === inspector);
   const target = $('#inspector-body');
+  if (step === 'scene') return renderSceneInspector(target);
   if (inspector === 'ai') {
     renderAI(target);
   } else if (inspector === 'pose') {
@@ -570,6 +634,70 @@ function renderInspector() {
     '<button class="button quiet wide" id="cameraSettings">' + icon('camera') + '摄像头设置</button>');
   $('#modelSettings').onclick = openSettings;
   $('#cameraSettings').onclick = openCameraSettings;
+  paintIcons();
+}
+
+function renderSceneInspector(target) {
+  const scene = currentScene();
+  const item = scene.objects.find(object => sceneObjectKey(object.id) === sceneSelection);
+  const dimensions = (labels, values) => '<div class="field-pair">' + labels.map((label, index) =>
+    field(label + ' (m)', 'size' + index, values[index], 'number')).join('') + '</div>';
+  const poseFields = value => vectors('世界位置 (m)', 'origin', value.origin) + vectors('旋转 RPY (rad)', 'rpy', value.rpy);
+  const sizeFrom = (values, count) => {
+    const size = Array.from({ length: count }, (_, index) => values['size' + index]);
+    if (!size.every(value => Number.isFinite(value) && value > 0)) throw new Error('尺寸必须为正数。');
+    return size;
+  };
+  let fields, save, action = '';
+  if (item) {
+    const shape = sceneShapes[item.shape];
+    fields = heading(shape?.label ?? 'URDF 物件', item.name, 'part') + field('名称', 'name', item.name) +
+      (shape ? dimensions(shape.dimensions, item.size) : '') + poseFields(item);
+    if (shape) fields += field('颜色', 'color', item.color, 'color');
+    else {
+      const source = job.scene_assets?.[item.asset]?.source ?? '资源缺失';
+      fields += '<p class="subtle">' + esc(source) + ' · 静态场景物件</p>';
+    }
+    action = '<button id="removeSceneObject" type="button" class="button secondary">' + icon('trash-2') + '删除物件</button>';
+    save = values => {
+      const name = nameOf(values.name);
+      const pose = { name, origin: values.origin, rpy: values.rpy };
+      if (shape) Object.assign(pose, { size: sizeFrom(values, item.size.length), color: values.color });
+      editScene(() => Object.assign(item, pose));
+    };
+  } else if (sceneSelection === 'ground') {
+    fields = heading('世界', '地面', 'part') + select('地面', 'enabled', String(scene.ground),
+      [['true', '启用'], ['false', '关闭']]) + dimensions(['长度', '宽度'], scene.ground_size) +
+      '<p class="subtle">地面上表面位于 Z = 0 m。</p>';
+    save = values => {
+      const size = sizeFrom(values, 2);
+      editScene(target => Object.assign(target, { ground: values.enabled === 'true', ground_size: size }));
+    };
+  } else {
+    fields = heading('机器人', '出生位姿', 'part') + poseFields(robotSpawn(project, scene)) +
+      '<p class="subtle">此处设置机器人根 Link 在场景中的初始位姿。</p>';
+    if (scene.spawn) action = '<button id="resetSceneSpawn" type="button" class="button secondary">恢复模型位姿</button>';
+    save = ({ origin, rpy }) => editScene(target => { target.spawn = { origin, rpy }; });
+  }
+  target.innerHTML = '<form id="sceneForm">' + fields +
+    '<p id="sceneFormError" class="form-error" hidden></p><div class="inline-actions">' + action +
+    '<button class="button primary" type="submit">应用</button></div></form>';
+  $('#sceneForm').onsubmit = event => {
+    event.preventDefault();
+    const values = formValues(event.currentTarget);
+    try {
+      if (values.origin && ![...values.origin, ...values.rpy].every(Number.isFinite)) throw new Error('请输入有效位姿。');
+      save(values);
+    } catch (error) {
+      $('#sceneFormError').textContent = error.message;
+      $('#sceneFormError').hidden = false;
+    }
+  };
+  $('#removeSceneObject')?.addEventListener('click', () => {
+    sceneSelection = 'robot';
+    editScene(target => { target.objects = target.objects.filter(object => object.id !== item.id); });
+  });
+  $('#resetSceneSpawn')?.addEventListener('click', () => editScene(target => { target.spawn = null; }));
   paintIcons();
 }
 
@@ -1066,6 +1194,15 @@ function modal(title, content, css = '') {
   paintIcons();
 }
 
+function formValues(form) {
+  const values = Object.fromEntries([...form.querySelectorAll('[data-field]')].map(input =>
+    [input.dataset.field, input.type === 'number' ? input.valueAsNumber : input.value]));
+  for (const input of form.querySelectorAll('[data-vector]')) {
+    (values[input.dataset.vector] ??= [0, 0, 0])[Number(input.dataset.coordinate)] = input.valueAsNumber;
+  }
+  return values;
+}
+
 function formDialog(title, fields, confirm, onSubmit) {
   modal(title, '<form id="dialogForm" class="dialog-body form-body">' + fields +
     '<p id="formError" class="form-error" hidden></p><div class="dialog-actions">' +
@@ -1074,13 +1211,8 @@ function formDialog(title, fields, confirm, onSubmit) {
   $('#cancelDialog').onclick = () => dialog.close();
   $('#dialogForm').onsubmit = event => {
     event.preventDefault();
-    const values = Object.fromEntries([...event.currentTarget.querySelectorAll('[data-field]')].map(input =>
-      [input.dataset.field, input.type === 'number' ? input.valueAsNumber : input.value]));
-    for (const input of event.currentTarget.querySelectorAll('[data-vector]')) {
-      (values[input.dataset.vector] ??= [0, 0, 0])[Number(input.dataset.coordinate)] = input.valueAsNumber;
-    }
     try {
-      onSubmit(values);
+      onSubmit(formValues(event.currentTarget));
       dialog.close();
     } catch (error) {
       $('#formError').textContent = error.message;
@@ -1331,6 +1463,54 @@ async function droppedFiles(items, fallback) {
   return result;
 }
 
+function openSceneAssetImport() {
+  modal('导入 URDF 物件', '<div class="dialog-body"><div class="drop-area" id="sceneDropArea">' + icon('cloud-upload') +
+    '<strong>拖放 URDF 或资源 ZIP</strong><span>包含外部网格时，请一并导入资源文件夹或 ZIP。</span>' +
+    '<div class="inline-actions"><button id="pickSceneFiles" class="button primary">选择文件</button>' +
+    '<button id="pickSceneFolder" class="button secondary">选择文件夹</button></div></div>' +
+    '<p id="sceneImportStatus" class="subtle" role="status" hidden></p></div>');
+  $('#pickSceneFiles').onclick = () => $('#sceneModelInput').click();
+  $('#pickSceneFolder').onclick = () => $('#sceneFolderInput').click();
+  const drop = $('#sceneDropArea');
+  drop.ondragover = event => { event.preventDefault(); drop.classList.add('drag'); };
+  drop.ondragleave = () => drop.classList.remove('drag');
+  drop.ondrop = async event => {
+    event.preventDefault();
+    drop.classList.remove('drag');
+    try { await importSceneFiles(await droppedFiles([...event.dataTransfer.items], [...event.dataTransfer.files])); }
+    catch (error) { toast(error.message, true); }
+  };
+}
+
+async function importSceneFiles(files) {
+  if (!files.length || loading) return;
+  const status = $('#sceneImportStatus');
+  if (!status) return;
+  loading = true;
+  status.hidden = false;
+  status.classList.remove('form-error');
+  status.textContent = '正在导入 URDF 和网格…';
+  const workspace = job;
+  const body = new FormData();
+  for (const entry of files) {
+    const file = entry.file ?? entry;
+    body.append('files', file, entry.path ?? (file.webkitRelativePath || file.name));
+  }
+  try {
+    const { item, asset } = await (await projectApi('scene-assets', body)).json();
+    if (job !== workspace) return;
+    (workspace.scene_assets ??= {})[item.asset] = asset;
+    sceneSelection = sceneObjectKey(item.id);
+    editScene(scene => scene.objects.push(item));
+    if ($('#sceneImportStatus') === status) dialog.close();
+    setView();
+    toast('URDF 物件已添加到场景。');
+  } catch (error) {
+    status.classList.add('form-error');
+    status.textContent = error.message;
+  } finally { loading = false; }
+}
+
 async function loadDemo(name) {
   if (loading) return;
   loading = true;
@@ -1408,7 +1588,8 @@ function openDiffDrive() {
 
 function openExport() {
   if (!project) return;
-  step = 'export';
+  if (step !== 'scene') step = 'export';
+  else if (!project.scene) editScene(() => {});
   render();
   modal('测试与导出', '<div class="dialog-body export-body"><div class="export-summary">' +
     '<span class="selection-symbol">' + icon('box') + '</span><div><strong>' + esc(project.name) +
@@ -1426,8 +1607,9 @@ function openExport() {
     '<div class="inline-actions"><button class="button secondary" id="verifyModel">' + icon('check') + '检查模型</button>' +
     '<button class="button secondary" id="testPose">' + icon('scan-line') + '在 3D 中试转</button>' +
     '<button class="button primary push" id="downloadModel">' + icon('download') + '下载模型 ZIP</button></div></section>' +
-    '<section><h4>ROS 2 仿真包</h4>' +
-    '<p class="subtle">包含 RViz 预览和 Gazebo 仿真启动文件，面向 ROS 2 Jazzy / Gazebo Harmonic。</p>' +
+    '<section><h4>' + (project.scene ? 'ROS 2 场景包' : 'ROS 2 仿真包') + '</h4>' +
+    '<p class="subtle">' + (project.scene ? '包含机器人 URDF、组合场景 URDF 和 Gazebo 世界。' :
+      '包含 RViz 预览和 Gazebo 仿真启动文件，面向 ROS 2 Jazzy / Gazebo Harmonic。') + '</p>' +
     '<div class="inline-actions"><button class="button secondary" id="setDiffDrive">' +
     (project.diff_drive ? '差速驱动已配置' : '差速驱动设置') + '</button>' +
     '<button class="button secondary" id="verifyRos2">' + icon('check') + '检查 ROS 2 包</button>' +
@@ -1450,6 +1632,7 @@ function openExport() {
   $('#verifyRos2').onclick = () => verifyModel(['ros2']);
   $('#downloadRos2').onclick = () => downloadExport({ formats: ['ros2'] });
   $('#downloadTraining').onclick = () => downloadExport({ training: exportOptions.training, formats: [] });
+  if (step === 'scene') $('#downloadRos2').focus();
 }
 
 function showStatus(messages, error = false) {
@@ -1504,9 +1687,14 @@ function resetPose() {
 
 for (const button of document.querySelectorAll('[data-step]')) button.onclick = () => {
   if (button.dataset.step === 'import') return openImport();
-  if (button.dataset.step === 'export') return openExport();
-  step = 'configure';
+  if (!project) return;
+  if (button.dataset.step === 'export') {
+    step = 'export';
+    return openExport();
+  }
+  step = button.dataset.step;
   render();
+  setView();
 };
 for (const button of document.querySelectorAll('[data-tree]')) button.onclick = () => {
   treeTab = button.dataset.tree;
@@ -1553,6 +1741,11 @@ for (const input of [$('#modelInput'), $('#folderInput')]) input.onchange = () =
   const files = [...input.files];
   input.value = '';
   importFiles(files);
+};
+for (const input of [$('#sceneModelInput'), $('#sceneFolderInput')]) input.onchange = () => {
+  const files = [...input.files];
+  input.value = '';
+  importSceneFiles(files);
 };
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !dialog.open && $('#viewport').classList.contains('expanded-view')) {

@@ -136,13 +136,16 @@ def restore_ros2_settings(file, files, project):
         return project
     values = project.model_dump()
     values["diff_drive"] = configuration.get("diff_drive")
-    if not project.fixed_base:
+    values["scene"] = configuration.get("scene")
+    pose = configuration.get("model_pose")
+    if pose is None and not project.fixed_base:
         pose = configuration["spawn_pose"]
+    if pose is not None:
         values.update(world_origin=pose[:3], world_rpy=pose[3:])
     return Project.model_validate(values)
 
 
-def import_urdf(file, files):
+def import_urdf(file, files, *, geometry_only=False):
     root = ET.parse(file).getroot()
     if root.tag != "robot":
         raise ValueError("URDF 缺少 robot 根节点。")
@@ -152,7 +155,7 @@ def import_urdf(file, files):
     incoming = {node.find("child").attrib["link"]: node for node in joint_nodes}
     if len(incoming) != len(joint_nodes):
         raise ValueError("URDF 中有 Link 被多个关节连接。")
-    auxiliary = urdf_sensors(root, project, link_nodes, incoming)
+    auxiliary = set() if geometry_only else urdf_sensors(root, project, link_nodes, incoming)
     world = link_nodes.get("world")
     world_joints = [joint for joint in joint_nodes if joint.find("parent").get("link") == "world"]
     if (world is not None and not len(world) and "world" not in incoming and len(world_joints) == 1
@@ -206,7 +209,7 @@ def import_urdf(file, files):
         if node.find("collision") is None:
             link.collision = "none"
         inertial = node.find("inertial")
-        if inertial is not None:
+        if inertial is not None and not geometry_only:
             pose = xml_pose(inertial.find("origin"))
             link.mass = float(inertial.find("mass").attrib["value"])
             link.center = tuple(pose[:3, 3])
@@ -215,6 +218,8 @@ def import_urdf(file, files):
                                (("ixx", "ixy", "ixz"), ("ixy", "iyy", "iyz"), ("ixz", "iyz", "izz"))])
             link.inertia = tensor_values(pose[:3, :3] @ matrix @ pose[:3, :3].T)
         project.links.append(link)
+    if geometry_only:
+        return parts, project
     for node in joint_nodes:
         parent = node.find("parent").attrib["link"]
         child = node.find("child").attrib["link"]

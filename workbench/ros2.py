@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from .model import frame, hierarchy, identifier, tensor, xyz_rpy, zero_coordinates
+from .scene import create_scene_layout, create_scene_urdf, create_world, scene_objects, scene_spawn_transform
+from .scene_assets import write_scene_assets
 
 TEMPLATES = Path(__file__).parent / "templates" / "ros2"
 
@@ -215,17 +217,18 @@ def bridge_configuration(model):
     return bridges
 
 
-def add_ros2_package(archive, name, project, model, urdf, warnings):
+def add_ros2_package(archive, name, project, model, urdf, warnings, scene_assets):
     robot_name = model.get("name")
     root, _, transforms = hierarchy(project)
-    pose = frame(project.world_origin, project.world_rpy) @ transforms[root.id]
-    xyz, rpy = xyz_rpy(pose)
+    spawn = scene_spawn_transform(project, transforms[root.id])
+    xyz, rpy = xyz_rpy(spawn)
     pose = [0.0] * 6 if project.fixed_base else [*xyz, *rpy]
     simulation = ET.Element("robot", name=robot_name, attrib={"xmlns:xacro": "http://www.ros.org/wiki/xacro"})
     ET.SubElement(simulation, "xacro:include", filename="robot.urdf")
     controllers, spawners, control_dependencies = controller_configuration(project, simulation, name)
     bridges = bridge_configuration(model)
-    fixed_frame = "world" if project.fixed_base else identifier(root.name)
+    scene = project.scene
+    fixed_frame = "world" if project.fixed_base or scene is not None else identifier(root.name)
 
     dependencies = {"ament_index_python", "launch", "launch_ros", "robot_state_publisher", "rosgraph_msgs",
                     "joint_state_publisher_gui", "rviz2", "xacro", "ros_gz_sim", "ros_gz_bridge",
@@ -246,18 +249,34 @@ ament_package()
 """)
     write("urdf/robot.urdf", urdf)
     write("urdf/simulation.urdf.xacro", xml_bytes(simulation))
+    world = (TEMPLATES / "worlds/workbench.sdf").read_bytes()
+    if scene is not None:
+        reserved = {"world", robot_name, *(link.get("name") for link in model.findall("link"))}
+        items = list(scene_objects(scene, reserved))
+        assets = write_scene_assets(archive, name, scene, scene_assets)
+        write("urdf/scene.urdf", xml_bytes(create_scene_urdf(model, project, root, spawn, items, assets, name)))
+        world = xml_bytes(create_world(world, items, assets, name))
+        write("config/scene_layout.json", json.dumps(create_scene_layout(root, spawn, items, assets),
+                                                   indent=2, ensure_ascii=False) + "\n")
+        if assets:
+            write("config/scene_assets.json", json.dumps(assets, indent=2, ensure_ascii=False) + "\n")
+    write("worlds/workbench.sdf", world)
     if controllers:
         write("config/controllers.yaml", json.dumps(controllers, indent=2) + "\n")
     write("config/bridge.yaml", json.dumps(bridges, indent=2) + "\n")
     drive = controllers.get("diff_drive_controller", {}).get("ros__parameters")
-    write("config/simulation.json", json.dumps({
+    metadata = {
         "step2urdf_version": 1, "robot": robot_name, "spawn_pose": pose, "controllers": spawners,
         "camera": project.camera is not None,
         "diff_drive": None if drive is None else {
             "left_joints": drive["left_wheel_names"], "right_joints": drive["right_wheel_names"],
             "wheel_separation": drive["wheel_separation"], "wheel_radius": drive["wheel_radius"],
         },
-    }, indent=2) + "\n")
+    }
+    if scene is not None:
+        model_origin, model_rpy = xyz_rpy(frame(project.world_origin, project.world_rpy) @ transforms[root.id])
+        metadata.update(scene=scene.model_dump(mode="json"), model_pose=[*model_origin, *model_rpy])
+    write("config/simulation.json", json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
     write("config/display.rviz", json.dumps({"Visualization Manager": {
         "Global Options": {"Fixed Frame": fixed_frame},
         "Displays": [{"Class": "rviz_default_plugins/Grid", "Enabled": True, "Name": "Grid"},
@@ -265,12 +284,12 @@ ament_package()
                       "Description Source": "Topic", "Description Topic": {"Value": "/robot_description",
                                                                            "Durability Policy": "Transient Local"}}],
     }}, indent=2) + "\n")
-    for path in ("launch/display.launch.py", "launch/gazebo.launch.py", "worlds/workbench.sdf"):
+    for path in ("launch/display.launch.py", "launch/gazebo.launch.py"):
         write(path, (TEMPLATES / path).read_bytes())
-    write("README.md", readme(name, controllers, bridges, warnings))
+    write("README.md", readme(name, controllers, bridges, warnings, has_scene=scene is not None))
 
 
-def readme(name, controllers, bridges, warnings):
+def readme(name, controllers, bridges, warnings, *, has_scene):
     lines = [
         f"# {name}", "",
         "目标环境为 Ubuntu 24.04、ROS 2 Jazzy 和 Gazebo Harmonic。", "",
@@ -284,6 +303,13 @@ def readme(name, controllers, bridges, warnings):
         "~~~bash", f"ros2 launch {name} gazebo.launch.py", "~~~", "",
         "可加 gui:=false 启动无窗口仿真。相机需要可用的渲染驱动。", "",
     ]
+    if has_scene:
+        lines.extend(["场景文件", "",
+                      "- urdf/robot.urdf 保存机器人模型。",
+                      "- urdf/scene.urdf 保存机器人与环境的组合布局，供 RViz 预览。",
+                      "- config/scene_layout.json 记录机器人和环境物件在 world 坐标系中的位置和 RPY。",
+                      "- meshes/scene/ 保存导入的 URDF 场景物件的网格。",
+                      "- worlds/workbench.sdf 保存 Gazebo 地面与静态障碍物。Gazebo 启动文件在该世界中放置机器人。", ""])
     if "joint_trajectory_controller" in controllers:
         joints = controllers["joint_trajectory_controller"]["ros__parameters"]["joints"]
         joint_names = json.dumps(joints)

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator, model_validator
 from trimesh.transformations import euler_from_matrix, euler_matrix, quaternion_from_matrix, rotation_matrix
 
 Vec3 = tuple[float, float, float]
@@ -85,6 +85,48 @@ class DiffDrive(Model):
     wheel_radius: float = Field(gt=0)
 
 
+class ScenePose(Model):
+    origin: Vec3 = ZERO
+    rpy: Vec3 = ZERO
+
+
+class SceneItem(ScenePose):
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+
+
+class SceneObject(SceneItem):
+    shape: Literal["box", "cylinder", "sphere"]
+    size: tuple[PositiveFloat, ...]
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+
+    @model_validator(mode="after")
+    def check_dimensions(self):
+        dimensions = {"box": 3, "cylinder": 2, "sphere": 1}
+        if len(self.size) != dimensions[self.shape]:
+            raise ValueError(f"{self.shape} 需要 {dimensions[self.shape]} 个尺寸")
+        return self
+
+
+class SceneUrdf(SceneItem):
+    shape: Literal["urdf"] = "urdf"
+    asset: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class SimulationScene(Model):
+    ground: bool = True
+    ground_size: tuple[PositiveFloat, PositiveFloat] = (12, 12)
+    objects: list[Annotated[SceneObject | SceneUrdf, Field(discriminator="shape")]] = Field(default_factory=list)
+    spawn: ScenePose | None = None
+
+    @field_validator("objects")
+    @classmethod
+    def unique_ids(cls, objects):
+        if len({item.id for item in objects}) != len(objects):
+            raise ValueError("场景物件 ID 重复")
+        return objects
+
+
 class Project(Model):
     name: str
     links: list[Link] = Field(default_factory=list)
@@ -93,6 +135,7 @@ class Project(Model):
     camera: Camera | None = None
     imu: Imu | None = None
     diff_drive: DiffDrive | None = None
+    scene: SimulationScene | None = None
     world_origin: Vec3 = ZERO
     world_rpy: Vec3 = ZERO
     fixed_base: bool = True

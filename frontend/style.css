@@ -120,6 +120,8 @@ h2, h3, h4, p { margin: 0; }
 .visibility.icon-button { width: 21px; height: 24px; margin-left: 3px; }
 .visibility svg { width: 12px; height: 12px; }
 .panel-bottom { padding: 12px; border-top: 1px solid var(--border); }
+.workspace .search[hidden], .workspace .tabs[hidden], #resetPose[hidden] { display: none; }
+.scene-actions { display: grid; gap: 7px; }
 .selection-actions { margin-top: 7px; display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 11px; }
 .empty-tree { padding: 17px 9px; color: var(--muted); text-align: center; font-size: 12px; }
 .parts-filter { margin: 4px 5px 9px; }

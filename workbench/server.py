@@ -24,6 +24,7 @@ from .collisions import CollisionScene
 from .exporters import export_zip, inspect_export
 from .importers import MODEL_TYPES, import_model
 from .model import Model, Project, frame, identifier, properties, tensor_values
+from .scene_assets import import_scene_asset, restore_scene_assets
 from .suggestions import axis_suggestions, propose_links, structure
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +36,7 @@ _scenes = OrderedDict()
 _scenes_lock = RLock()
 _prepared_ros2 = None
 _prepared_ros2_lock = RLock()
+_project_writes_lock = RLock()
 
 
 class ExportRequest(Model):
@@ -66,7 +68,7 @@ class LimitsRequest(Model):
 
 def collision_scene(job, project):
     # Motion coordinates and bounds do not change collision geometry or CAD frames.
-    topology = project.model_dump(exclude={"zero_pose", "world_origin", "world_rpy", "camera", "imu", "diff_drive"})
+    topology = project.model_dump(exclude={"zero_pose", "world_origin", "world_rpy", "camera", "imu", "diff_drive", "scene"})
     for joint in topology["joints"]:
         for key in ("lower", "upper", "effort", "velocity", "damping", "friction"):
             joint.pop(key)
@@ -100,8 +102,9 @@ def ros2_export(job, request):
     with _prepared_ros2_lock:
         if _prepared_ros2 is not None and _prepared_ros2[0] == key:
             return _prepared_ros2[1]
-        bundle = export_zip(request.project, read_job(job)["parts"], request.formats, request.merge,
-                            simplify_urdf=request.simplify_urdf)
+        payload = read_job(job)
+        bundle = export_zip(request.project, payload["parts"], request.formats, request.merge,
+                            simplify_urdf=request.simplify_urdf, scene_assets=payload.get("scene_assets"))
         # A validation followed by a download can reuse one bounded in-memory package.
         _prepared_ros2 = (key, bundle) if len(bundle) <= 64 * 1024 * 1024 else None
         return bundle
@@ -121,9 +124,11 @@ def persist(job: str, payload: dict):
             path.unlink(missing_ok=True)
 
 
-def create_job(parts, project, source):
+def create_job(parts, project, source, scene_assets=None):
     job = uuid4().hex
     payload = {"version": 1, "id": job, "source": source, "parts": parts, "project": project.model_dump()}
+    if scene_assets:
+        payload["scene_assets"] = scene_assets
     persist(job, payload)
     return payload
 
@@ -178,20 +183,39 @@ def read_assets(files, root):
     return list(written.values())
 
 
+def check_saved_mesh(part):
+    if not isinstance(part["name"], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", part["color"]):
+        raise ValueError("工程内的零件格式无效。")
+    vertices, faces = np.asarray(part["vertices"]), np.asarray(part["faces"])
+    if (vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all() or
+            faces.ndim != 2 or faces.shape[1] != 3 or not np.issubdtype(faces.dtype, np.integer) or
+            not len(faces) or faces.min() < 0 or faces.max() >= len(vertices)):
+        raise ValueError("工程包含无效网格。")
+
+
 def restore(path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("version") != 1 or not isinstance(payload.get("parts"), dict):
         raise ValueError("无法读取工程。请选择 Step2URDF 保存的工程文件。")
     parts = payload["parts"]
     for key, part in parts.items():
-        if part["id"] != key or not isinstance(part["name"], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", part["color"]):
+        if part["id"] != key:
             raise ValueError("工程内的零件格式无效。")
-        vertices, faces = np.asarray(part["vertices"]), np.asarray(part["faces"])
-        if (vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all() or
-                faces.ndim != 2 or faces.shape[1] != 3 or not np.issubdtype(faces.dtype, np.integer) or
-                not len(faces) or faces.min() < 0 or faces.max() >= len(vertices)):
-            raise ValueError("工程包含无效网格。")
-    return parts, Project.model_validate(payload["project"])
+        check_saved_mesh(part)
+    scene_assets = payload.get("scene_assets", {})
+    if not isinstance(scene_assets, dict):
+        raise ValueError("工程内的场景 URDF 资源格式无效。")
+    for asset in scene_assets.values():
+        if not isinstance(asset["source"], str) or not asset["parts"]:
+            raise ValueError("工程内的场景 URDF 资源格式无效。")
+        for part in asset["parts"]:
+            check_saved_mesh(part)
+            if not all(isinstance(part[role], bool) for role in ("visual", "collision")):
+                raise ValueError("工程内的场景 URDF 资源格式无效。")
+    project = Project.model_validate(payload["project"])
+    if project.scene and any(item.shape == "urdf" and item.asset not in scene_assets for item in project.scene.objects):
+        raise ValueError("工程缺少场景 URDF 网格资源。")
+    return parts, project, scene_assets
 
 
 @app.get("/api/projects")
@@ -224,8 +248,8 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form("")):
             assets = read_assets(files, root)
             project_file = next((file for file in assets if file.name.endswith(".cad2urdf.json")), None)
             if project_file:
-                parts, project = restore(project_file)
-                return create_job(parts, project, project_file.name)
+                parts, project, scene_assets = restore(project_file)
+                return create_job(parts, project, project_file.name, scene_assets)
             candidates = [file for file in assets if file.suffix.lower() in MODEL_TYPES]
             selected = next((file for file in candidates if file.relative_to(root).as_posix() == preferred), None)
             if selected is None:
@@ -236,17 +260,42 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form("")):
             if selected is None:
                 raise ValueError("未找到 STEP、URDF、MJCF、USD 或 Step2URDF 工程文件。")
             parts, project = import_model(selected, assets)
-            return create_job(parts, project, selected.name)
+            return create_job(parts, project, selected.name, restore_scene_assets(selected, assets, project.scene))
     except (ValueError, RuntimeError, BadZipFile, KeyError, IndexError, TypeError, OSError, SyntaxError, ValidationError) as error:
         raise HTTPException(422, str(error)) from error
 
 
 @app.put("/api/projects/{job}")
 def save_project(job: str, project: Project):
-    payload = read_job(job)
-    payload["project"] = project.model_dump()
-    persist(job, payload)
+    with _project_writes_lock:
+        payload = read_job(job)
+        payload["project"] = project.model_dump()
+        persist(job, payload)
     return {"saved": True}
+
+
+@app.post("/api/projects/{job}/scene-assets")
+def upload_scene_asset(job: str, files: list[UploadFile] = File(...), preferred: str = Form("")):
+    job_path(job)
+    try:
+        with tempfile.TemporaryDirectory(prefix="step2urdf-scene-") as directory:
+            root = Path(directory)
+            files = read_assets(files, root)
+            candidates = [file for file in files if file.suffix.lower() == ".urdf"]
+            source = next((file for file in candidates if file.relative_to(root).as_posix() == preferred), None)
+            if source is None:
+                source = min(candidates, key=lambda file: (len(file.parts), file.name), default=None)
+            if source is None:
+                raise ValueError("未找到 URDF。请选择 URDF 文件、资源文件夹或 ZIP。")
+            item, asset = import_scene_asset(source, files)
+        with _project_writes_lock:
+            payload = read_job(job)
+            payload.setdefault("scene_assets", {})[item.asset] = asset
+            persist(job, payload)
+        return Response(json.dumps({"item": item.model_dump(), "asset": asset}, ensure_ascii=False),
+                        media_type="application/json")
+    except (ValueError, RuntimeError, BadZipFile, KeyError, IndexError, TypeError, OSError, SyntaxError, ValidationError) as error:
+        raise HTTPException(422, str(error)) from error
 
 
 @app.post("/api/projects/{job}/validate")
@@ -257,8 +306,9 @@ def validate_project(job: str, request: ExportRequest):
                 return {"errors": [], "warnings": json.loads(archive.read("validation.json"))["warnings"]}
         except (ValueError, RuntimeError, KeyError) as error:
             return {"errors": [str(error)], "warnings": []}
-    errors, warnings = inspect_export(request.project, read_job(job)["parts"], request.formats, request.merge,
-                                      simplify_urdf=request.simplify_urdf)
+    payload = read_job(job)
+    errors, warnings = inspect_export(request.project, payload["parts"], request.formats, request.merge,
+                                      simplify_urdf=request.simplify_urdf, scene_assets=payload.get("scene_assets"))
     return {"errors": errors, "warnings": warnings}
 
 
@@ -337,8 +387,9 @@ def export(job: str, request: ExportRequest):
         if request.formats == ["ros2"] and request.training is None:
             result = ros2_export(job, request)
         else:
-            result = export_zip(request.project, read_job(job)["parts"], request.formats, request.merge,
-                                request.training, simplify_urdf=request.simplify_urdf)
+            payload = read_job(job)
+            result = export_zip(request.project, payload["parts"], request.formats, request.merge,
+                                request.training, simplify_urdf=request.simplify_urdf, scene_assets=payload.get("scene_assets"))
     except (ValueError, RuntimeError, KeyError) as error:
         raise HTTPException(422, str(error)) from error
     name = identifier(request.project.name)

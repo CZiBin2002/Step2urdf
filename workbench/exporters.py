@@ -17,6 +17,7 @@ from trimesh.geometry import align_vectors
 from .collision_geometry import collision_meshes
 from .model import Project, configuration_at_zero, frame, hierarchy, identifier, numbers, points_in, properties, quaternion, tensor_values, validate, xyz_rpy
 from .ros2 import add_ros2_package, check_ros2_project, inspect_ros2_description, ros2_package_name
+from .scene import scene_spawn_transform
 
 
 SIMPLIFICATION_LOCK = Lock()
@@ -200,8 +201,9 @@ def make_urdf(project, parts, archive, merge, geometry_frames, *, simplify=False
                 ET.SubElement(material, "color", rgba=numbers([*color_values(color), 1]))
     names = {link.id: identifier(link.name) for link in project.links}
     joint_names = {joint.id: identifier(joint.name) for joint in project.joints}
-    root_pose = frame(project.world_origin, project.world_rpy) @ transforms[root.id]
     if project.fixed_base:
+        root_pose = (scene_spawn_transform(project, transforms[root.id]) if package
+                     else frame(project.world_origin, project.world_rpy) @ transforms[root.id])
         # The fixed joint anchors the base even when its CAD-to-world pose is identity.
         reference, index = 'world', 1
         while reference in names.values():
@@ -431,13 +433,13 @@ def check_export(project: Project, parts: dict, formats=()):
     return errors, warnings
 
 
-def inspect_export(project: Project, parts: dict, formats, merge, *, simplify_urdf=False):
+def inspect_export(project: Project, parts: dict, formats, merge, *, simplify_urdf=False, scene_assets=None):
     errors, warnings = check_export(project, parts, formats)
     if errors or not formats:
         return errors, warnings
     name = identifier(project.name)
     try:
-        bundle = export_zip(project, parts, formats, merge, simplify_urdf=simplify_urdf)
+        bundle = export_zip(project, parts, formats, merge, simplify_urdf=simplify_urdf, scene_assets=scene_assets)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             warnings = json.loads(archive.read("validation.json"))["warnings"]
             if "urdf" in formats:
@@ -460,7 +462,7 @@ def inspect_export(project: Project, parts: dict, formats, merge, *, simplify_ur
     return errors, warnings
 
 
-def export_zip(project: Project, parts: dict, formats, merge=False, training=None, *, simplify_urdf=False):
+def export_zip(project: Project, parts: dict, formats, merge=False, training=None, *, simplify_urdf=False, scene_assets=None):
     from .training import add_training
 
     formats = set(formats)
@@ -493,7 +495,7 @@ def export_zip(project: Project, parts: dict, formats, merge=False, training=Non
             if ros2_errors:
                 raise ValueError(" ".join(ros2_errors))
             warnings.extend(ros2_warnings)
-            add_ros2_package(archive, package_name, project, model, urdf, warnings)
+            add_ros2_package(archive, package_name, project, model, urdf, warnings, scene_assets or {})
         if "mjcf" in formats or "usd" in formats:
             data = assembly(project, parts, merge, geometry_frames)
         if "mjcf" in formats:

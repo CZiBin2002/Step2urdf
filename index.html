@@ -22,11 +22,12 @@
   <nav class="workflow" aria-label="工作流程">
     <button data-step="import"><span class="step-no">01</span><span>导入模型</span></button><span class="step-rule"></span>
     <button class="active" data-step="configure"><span class="step-no">02</span><span>配置 Link / 关节</span></button><span class="step-rule"></span>
-    <button data-step="export"><span class="step-no">03</span><span>测试与导出</span></button>
+    <button data-step="scene"><span class="step-no">03</span><span>仿真场景</span></button><span class="step-rule"></span>
+    <button data-step="export"><span class="step-no">04</span><span>测试与导出</span></button>
   </nav>
   <main class="workspace">
     <aside class="explorer" aria-label="装配结构">
-      <div class="panel-title"><i data-lucide="layers-3"></i><h2>装配结构</h2><button id="importButton" class="icon-button" title="导入模型" aria-label="导入模型"><i data-lucide="folder-open"></i></button></div>
+      <div class="panel-title"><i data-lucide="layers-3"></i><h2 id="explorerTitle">装配结构</h2><button id="importButton" class="icon-button" title="导入模型" aria-label="导入模型"><i data-lucide="folder-open"></i></button></div>
       <label class="search"><i data-lucide="search"></i><input id="search" type="search" placeholder="搜索零件、Link 或关节"></label>
       <div id="tree-tabs" class="tabs"><button data-tree="links" class="active">Link</button><button data-tree="joints">关节</button><button data-tree="parts">零件</button><button data-tree="loops">闭链</button></div>
       <div id="tree" class="tree"></div>
@@ -78,6 +79,8 @@
   <div id="toast" class="toast" role="status" hidden></div>
   <input id="modelInput" type="file" multiple accept=".step,.stp,.urdf,.xml,.mjcf,.usd,.usda,.usdc,.zip,.json" hidden>
   <input id="folderInput" type="file" webkitdirectory multiple hidden>
+  <input id="sceneModelInput" type="file" multiple accept=".urdf,.zip,.stl,.obj,.dae,.ply,.glb,.gltf,.bin,.mtl,.png,.jpg,.jpeg" hidden>
+  <input id="sceneFolderInput" type="file" webkitdirectory multiple hidden>
   <script type="module" src="/frontend/main.js"></script>
 </body>
 </html>
