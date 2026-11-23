@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,7 +13,7 @@ import trimesh
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 from trimesh.transformations import quaternion_matrix, rotation_matrix
 
-from .model import Joint, Link, Loop, Mimic, Project, ZERO, frame, identifier, points_in, tensor_values, xyz_rpy
+from .model import Camera, Imu, Joint, Link, Loop, Mimic, Project, ZERO, frame, identifier, points_in, tensor_values, xyz_rpy
 from .step import COLORS, import_step, mesh_part
 
 MODEL_TYPES = {".step", ".stp", ".urdf", ".xml", ".mjcf", ".usd", ".usda", ".usdc"}
@@ -65,16 +66,107 @@ def geometry(node, file, files):
     raise ValueError(f"暂不支持 {kind} 几何。")
 
 
+def urdf_sensors(root, project, link_nodes, incoming):
+    auxiliary = set()
+    gazebo_elements = root.findall("gazebo[@reference]")
+    mounted_on = {element.get("reference") for element in gazebo_elements}
+    for gazebo in gazebo_elements:
+        parent = gazebo.get("reference")
+        if parent not in link_nodes:
+            continue
+        for sensor in gazebo.findall("sensor"):
+            pose = sensor.find("pose")
+            if pose is not None and (pose.get("relative_to", parent) != parent
+                                     or pose.get("rotation_format", "euler_rpy") != "euler_rpy"
+                                     or pose.get("degrees") in {"true", "1"}):
+                continue
+            origin = vector(sensor.findtext("pose"), (0, 0, 0, 0, 0, 0))
+            if len(origin) != 6:
+                continue
+            if sensor.get("type") == "imu" and project.imu is None:
+                if not any(origin):
+                    project.imu = Imu(parent=parent)
+            if sensor.get("type") != "camera" or project.camera is not None:
+                continue
+            settings = sensor.find("camera")
+            if settings is None:
+                continue
+            values = {"parent": parent, "origin": origin[:3], "rpy": origin[3:]}
+            for key, path, cast in (
+                ("width", "image/width", int), ("height", "image/height", int),
+                ("horizontal_fov", "horizontal_fov", float),
+                ("near", "clip/near", float), ("far", "clip/far", float),
+            ):
+                text = settings.findtext(path)
+                if text is not None:
+                    values[key] = cast(text)
+            rate = sensor.findtext("update_rate")
+            if rate and float(rate) > 0:
+                values["fps"] = float(rate)
+            project.camera = Camera(**values)
+
+            base = sensor.get("name")
+            mount, optical = f"{base}_link", f"{base}_optical_frame"
+            # Our exporter recreates these frames from the stored sensor mount.
+            if (sensor.findtext("gz_frame_id") == optical
+                    and settings.findtext("optical_frame_id") == optical
+                    and mount in link_nodes and optical in link_nodes
+                    and not {mount, optical}.intersection(mounted_on)
+                    and not len(link_nodes[mount]) and not len(link_nodes[optical])
+                    and {child for child, joint in incoming.items() if joint.find("parent").get("link") == mount} == {optical}
+                    and all(joint.find("parent").get("link") != optical for joint in incoming.values())
+                    and all(joint is not None and joint.get("name") == f"{base}{suffix}"
+                            and joint.get("type") == "fixed" and joint.find("parent").get("link") == expected
+                            for joint, suffix, expected in ((incoming.get(mount), "_joint", parent),
+                                                            (incoming.get(optical), "_optical_joint", mount)))):
+                auxiliary.update((mount, optical))
+    return auxiliary
+
+
+def restore_ros2_settings(file, files, project):
+    metadata = file.parent.parent / "config/simulation.json"
+    if file.name != "robot.urdf" or metadata not in files:
+        return project
+    try:
+        configuration = json.loads(metadata.read_text(encoding="utf-8"))
+    except ValueError:
+        return project
+    if (not isinstance(configuration, dict) or configuration.get("step2urdf_version") != 1
+            or configuration.get("robot") != project.name):
+        return project
+    values = project.model_dump()
+    values["diff_drive"] = configuration.get("diff_drive")
+    if not project.fixed_base:
+        pose = configuration["spawn_pose"]
+        values.update(world_origin=pose[:3], world_rpy=pose[3:])
+    return Project.model_validate(values)
+
+
 def import_urdf(file, files):
     root = ET.parse(file).getroot()
     if root.tag != "robot":
         raise ValueError("URDF 缺少 robot 根节点。")
-    project = Project(name=root.get("name", file.stem))
+    project = Project(name=root.get("name", file.stem), fixed_base=False)
     link_nodes = {node.attrib["name"]: node for node in root.findall("link")}
     joint_nodes = root.findall("joint")
     incoming = {node.find("child").attrib["link"]: node for node in joint_nodes}
     if len(incoming) != len(joint_nodes):
         raise ValueError("URDF 中有 Link 被多个关节连接。")
+    auxiliary = urdf_sensors(root, project, link_nodes, incoming)
+    world = link_nodes.get("world")
+    world_joints = [joint for joint in joint_nodes if joint.find("parent").get("link") == "world"]
+    if (world is not None and not len(world) and "world" not in incoming and len(world_joints) == 1
+            and world_joints[0].get("type") == "fixed"
+            and all(sensor is None or sensor.parent != "world" for sensor in (project.camera, project.imu))):
+        mount = world_joints[0]
+        project.fixed_base = True
+        project.world_origin, project.world_rpy = xyz_rpy(xml_pose(mount.find("origin")))
+        incoming.pop(mount.find("child").get("link"))
+        joint_nodes.remove(mount)
+        auxiliary.add("world")
+    for name in auxiliary:
+        link_nodes.pop(name)
+    joint_nodes = [node for node in joint_nodes if node.find("child").get("link") not in auxiliary]
     parts = {}
     transforms = {}
     material_colors = {item.attrib["name"]: item.find("color") for item in root.findall("material")}
@@ -111,7 +203,7 @@ def import_urdf(file, files):
                                  mesh.faces, color=color, visual=role == "visual", collision=role == "collision")
                 parts[part["id"]] = part
                 link.parts.append(part["id"])
-        if not node.findall("collision"):
+        if node.find("collision") is None:
             link.collision = "none"
         inertial = node.find("inertial")
         if inertial is not None:
@@ -150,7 +242,7 @@ def import_urdf(file, files):
                         offset=float(mimic.get("offset", "0"))) if mimic is not None else None,
         )
         project.joints.append(joint)
-    return parts, project
+    return parts, restore_ros2_settings(file, files, project)
 
 
 def import_mjcf(file, files):

@@ -16,6 +16,7 @@ from trimesh.geometry import align_vectors
 
 from .collision_geometry import collision_meshes
 from .model import Project, configuration_at_zero, frame, hierarchy, identifier, numbers, points_in, properties, quaternion, tensor_values, validate, xyz_rpy
+from .ros2 import add_ros2_package, check_ros2_project, inspect_ros2_description, ros2_package_name
 
 
 SIMPLIFICATION_LOCK = Lock()
@@ -163,7 +164,7 @@ def add_urdf_camera(robot, camera, parent):
     ET.SubElement(clip, "far").text = numbers([camera.far])
 
 
-def make_urdf(project, parts, archive, merge, geometry_frames, *, simplify=False):
+def make_urdf(project, parts, archive, merge, geometry_frames, *, simplify=False, package=None):
     root, _, transforms = hierarchy(project)
     robot = ET.Element("robot", name=identifier(project.name))
     for link in project.links:
@@ -189,19 +190,19 @@ def make_urdf(project, parts, archive, merge, geometry_frames, *, simplify=False
                 path = mesh_paths.get(id(payload))
                 if path is None:
                     path = f"meshes/{label}.stl"
-                    archive.writestr(path, trimesh.exchange.stl.export_stl(payload))
-                    if simplify:
+                    archive.writestr(f"{package}/{path}" if package else path,
+                                     trimesh.exchange.stl.export_stl(payload))
+                    if simplify or package:
                         mesh_paths[id(payload)] = path
-                ET.SubElement(shape, "mesh", filename=path)
+                ET.SubElement(shape, "mesh", filename=f"package://{package}/{path}" if package else path)
             if color and role == "visual":
                 material = ET.SubElement(item, "material", name=f"{label}_material")
                 ET.SubElement(material, "color", rgba=numbers([*color_values(color), 1]))
     names = {link.id: identifier(link.name) for link in project.links}
     joint_names = {joint.id: identifier(joint.name) for joint in project.joints}
     root_pose = frame(project.world_origin, project.world_rpy) @ transforms[root.id]
-    if project.fixed_base and not np.allclose(root_pose, np.eye(4), atol=1e-10):
-        # URDF has no root origin attribute. Preserve the configured CAD-to-world
-        # orientation and placement with an explicit fixed reference frame.
+    if project.fixed_base:
+        # The fixed joint anchors the base even when its CAD-to-world pose is identity.
         reference, index = 'world', 1
         while reference in names.values():
             reference, index = f'world_{index}', index + 1
@@ -415,7 +416,7 @@ def make_usd(project, data):
 
 def check_export(project: Project, parts: dict, formats=()):
     errors, warnings = validate(project, parts)
-    if "urdf" in formats and (project.loops or any(joint.type == "ball" for joint in project.joints)):
+    if {"urdf", "ros2"}.intersection(formats) and (project.loops or any(joint.type == "ball" for joint in project.joints)):
         errors.append("标准 URDF 不支持闭链或球铰。请选择 MJCF 或 USD，或编辑为可导出的关节树。")
     if "usd" in formats and any(joint.mimic for joint in project.joints):
         errors.append("当前 USD 导出无法保留线性关节耦合。请选择 URDF 或 MJCF。")
@@ -423,6 +424,10 @@ def check_export(project: Project, parts: dict, formats=()):
         warnings.append("摄像头传感器配置仅包含在 URDF 导出中。")
     if project.imu is not None and {"mjcf", "usd"}.intersection(formats):
         warnings.append("IMU 传感器配置仅包含在 URDF 导出中。")
+    if "ros2" in formats and not errors:
+        ros2_errors, ros2_warnings = check_ros2_project(project)
+        errors.extend(ros2_errors)
+        warnings.extend(ros2_warnings)
     return errors, warnings
 
 
@@ -434,6 +439,7 @@ def inspect_export(project: Project, parts: dict, formats, merge, *, simplify_ur
     try:
         bundle = export_zip(project, parts, formats, merge, simplify_urdf=simplify_urdf)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+            warnings = json.loads(archive.read("validation.json"))["warnings"]
             if "urdf" in formats:
                 model = ET.fromstring(archive.read(f"{name}.urdf"))
                 for mesh in model.findall(".//mesh"):
@@ -478,6 +484,16 @@ def export_zip(project: Project, parts: dict, formats, merge=False, training=Non
             archive.writestr(f"{name}.urdf", make_urdf(
                 project, parts, archive, merge, geometry_frames, simplify=simplify_urdf,
             ))
+        if "ros2" in formats:
+            package_name = ros2_package_name(project.name)
+            urdf = make_urdf(project, parts, archive, merge, geometry_frames,
+                             simplify=simplify_urdf, package=package_name)
+            model = ET.fromstring(urdf)
+            ros2_errors, ros2_warnings = inspect_ros2_description(model, archive, package_name, project.fixed_base)
+            if ros2_errors:
+                raise ValueError(" ".join(ros2_errors))
+            warnings.extend(ros2_warnings)
+            add_ros2_package(archive, package_name, project, model, urdf, warnings)
         if "mjcf" in formats or "usd" in formats:
             data = assembly(project, parts, merge, geometry_frames)
         if "mjcf" in formats:

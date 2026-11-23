@@ -78,6 +78,13 @@ class Imu(Model):
     parent: str  # The mounting Link's frame is the sensor frame.
 
 
+class DiffDrive(Model):
+    left_joints: list[str] = Field(min_length=1)
+    right_joints: list[str] = Field(min_length=1)
+    wheel_separation: float = Field(gt=0)
+    wheel_radius: float = Field(gt=0)
+
+
 class Project(Model):
     name: str
     links: list[Link] = Field(default_factory=list)
@@ -85,6 +92,7 @@ class Project(Model):
     loops: list[Loop] = Field(default_factory=list)
     camera: Camera | None = None
     imu: Imu | None = None
+    diff_drive: DiffDrive | None = None
     world_origin: Vec3 = ZERO
     world_rpy: Vec3 = ZERO
     fixed_base: bool = True
@@ -229,10 +237,7 @@ def hierarchy(project: Project):
     return root, children, transforms
 
 
-def configuration_at_zero(project: Project) -> Project:
-    """Bake the configured home into joint frames, without changing link-local geometry."""
-    if not project.zero_pose:
-        return project
+def zero_coordinates(project: Project):
     joints = {joint.id: joint for joint in project.joints}
     for key in project.zero_pose:
         if key not in joints or joints[key].type == "fixed" or joints[key].mimic is not None:
@@ -251,6 +256,14 @@ def configuration_at_zero(project: Project) -> Project:
             coordinates[joint.id] = value
         return coordinates[joint.id]
 
+    return {joint.id: coordinate(joint) for joint in project.joints}
+
+
+def configuration_at_zero(project: Project) -> Project:
+    """Bake the configured home into joint frames, without changing link-local geometry."""
+    if not project.zero_pose:
+        return project
+    coordinates = zero_coordinates(project)
     root, children, transforms = hierarchy(project)
     posed = project.model_copy(deep=True, update={"zero_pose": {}})
     posed_links = {link.id: link for link in posed.links}
@@ -261,7 +274,7 @@ def configuration_at_zero(project: Project) -> Project:
         parent = stack.pop()
         for joint in children[parent]:
             parent_delta = deltas[parent]
-            value = coordinate(joint)
+            value = coordinates[joint.id]
             axis = np.asarray(joint.axis)
             motion = np.eye(4)
             if joint.type != "fixed" and value:

@@ -241,6 +241,9 @@ h4 { color: #d7e3ed; font-size: 12px; font-weight: 700; margin-bottom: 10px; }
 .pose-joint-links div:first-child { color: #85c5f8; }
 .pose-joint-links div:last-child { color: #6de9cd; }
 .pose-detail input[type="range"] { min-width: 0; width: 100%; margin: 0; accent-color: var(--warning); }
+.pose-detail input[type="range"].motion-blocked { accent-color: #ff8f85; }
+.pose-angle { color: var(--warning); white-space: nowrap; }
+.pose-scale { display: flex; justify-content: space-between; margin-top: -4px; color: var(--muted); font-size: 10px; }
 .pose-detail .check-row { margin: 0; }
 .pose-nudge { display: flex; gap: 5px; flex-wrap: wrap; }
 .pose-nudge .button { flex: 1; padding: 0 5px; min-height: 28px; white-space: nowrap; font-size: 11px; }

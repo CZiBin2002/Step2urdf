@@ -118,7 +118,9 @@ def test_zero_change_preserves_total_travel_and_world_geometry_in_export():
             xml = ET.fromstring(archive.read('test.urdf'))
             limit = xml.find("joint[@name='j']/limit")
             assert float(limit.get('upper')) - float(limit.get('lower')) == pytest.approx(5.8)
-            assert all(link.find('collision') is not None for link in xml.findall('link'))
+            physical = [link for link in xml.findall('link') if link.get('name') != 'world']
+            assert len(physical) == len(project.links)
+            assert all(link.find('collision') is not None for link in physical)
 
 
 def test_concave_opening_stays_open_and_convex_volumes_are_never_merged():

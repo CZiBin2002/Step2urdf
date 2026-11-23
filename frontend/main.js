@@ -7,7 +7,10 @@ import {
 
 import './style.css';
 import { Viewer, jointCoordinate } from './viewer.js';
-import { absolutePose, jointReviewGroup, poseRange, relativePose, reverseJointDirection } from './motion.js';
+import {
+  absolutePose, jointReviewGroup, motionResultMatchesTarget, previewPoseRange, projectForMotionPreview,
+  relativePose, requestedMotionDirection, reverseJointDirection,
+} from './motion.js';
 
 const $ = selector => document.querySelector(selector);
 const icon = name => '<i data-lucide="' + name + '"></i>';
@@ -40,13 +43,12 @@ let expanded = new Set();
 let folded = new Set();
 let onlyUnassigned = false;
 let pose = {};
-let previewPose = null;
 let poseFrame = null;
-let motionTimer = null;
 let motionRevision = 0;
 let motionBusy = false;
 let configurationBusy = false;
 let pendingMotion = null;
+let motionBoundary = null;
 let collisionGeometryKey = '';
 let collisions = false;
 let checkCollisions = true;
@@ -118,9 +120,7 @@ function cacheProject(reportError = true) {
 function invalidateMotion() {
   motionRevision++;
   pendingMotion = null;
-  previewPose = null;
-  clearTimeout(motionTimer);
-  motionTimer = null;
+  motionBoundary = null;
   if (poseFrame !== null) cancelAnimationFrame(poseFrame);
   poseFrame = null;
 }
@@ -207,7 +207,7 @@ function load(data) {
 function syncPoseView() {
   viewer?.sync(project, {
     kind: selection.kind, id: selection.id, parts: chosenParts, hidden, hiddenLinks,
-    pose: previewPose ?? pose, collisions, highlight: true,
+    pose, collisions, highlight: true,
   });
 }
 
@@ -241,79 +241,91 @@ async function refreshCollisionGeometry() {
 }
 
 function updatePoseControls() {
-  const previewing = previewPose !== null;
+  const checking = !configurationBusy && (motionBusy || pendingMotion !== null);
+  const message = !checkCollisions ? '仅运动学预览' : checking ? '检查运动路径…' : motionBoundary?.label ?? '';
   const status = $('#motionStatus');
-  if (status) status.textContent = !checkCollisions ? '仅运动学预览' : previewing ? '待碰撞确认' : '';
-  const displayedPose = previewPose ?? pose;
+  if (status && status.textContent !== message) status.textContent = message;
   document.querySelectorAll('[data-pose]').forEach(slider => {
     const number = slider.parentNode.querySelector('[data-pose-number]');
-    const value = displayedPose[slider.dataset.pose] ?? 0;
-    const rounded = Number(value.toFixed(6));
+    const value = pose[slider.dataset.pose] ?? 0;
     if (slider.valueAsNumber !== value) slider.value = value;
-    if (number.valueAsNumber !== rounded) number.value = rounded;
+    showPoseValue(slider, number, value);
+    slider.classList.toggle('motion-blocked', motionBoundary?.joint === slider.dataset.pose);
     slider.disabled = configurationBusy;
     number.disabled = configurationBusy;
   });
   for (const selector of ['#saveZeroPose', '#calculateLimits', '#clearZeroPose']) {
     const button = $(selector);
-    if (button) button.disabled = configurationBusy || motionBusy || previewing;
+    if (button) button.disabled = configurationBusy || checking;
   }
   const reset = $('#zeroPose');
   if (reset) reset.disabled = configurationBusy;
   const check = $('#checkMotionCollisions');
   if (check) check.disabled = configurationBusy;
   document.querySelectorAll('[data-nudge]').forEach(button => { button.disabled = configurationBusy || button.dataset.nudge === ''; });
-  document.querySelectorAll('[data-reverse-axis]').forEach(button => { button.disabled = configurationBusy || motionBusy || previewing; });
+  document.querySelectorAll('[data-reverse-axis]').forEach(button => { button.disabled = configurationBusy || checking; });
 }
 
-function requestMotion(target, defer = false) {
+function showPoseValue(slider, number, value) {
+  const lower = Number(slider.min);
+  const upper = Number(slider.max);
+  const rounded = Number(value.toFixed(6));
+  const display = value >= lower && value <= upper ? Math.min(upper, Math.max(lower, rounded)) : rounded;
+  if (number.valueAsNumber !== display) number.value = display;
+  const angle = slider.parentNode.querySelector('[data-pose-angle]');
+  if (angle) {
+    const degrees = Number((value * 180 / Math.PI).toFixed(1)) + '°';
+    if (angle.textContent !== degrees) {
+      angle.textContent = degrees;
+      slider.setAttribute('aria-valuetext', degrees);
+    }
+  }
+}
+
+function requestMotion(joint, value) {
   if (configurationBusy) return;
   if (!checkCollisions) {
-    pose = { ...pose, ...target };
+    pose = { ...pose, [joint]: value };
     schedulePoseView();
     updatePoseControls();
     return;
   }
-  const startingPreview = previewPose === null;
-  previewPose = { ...(previewPose ?? pose), ...target };
-  pendingMotion = null;
-  clearTimeout(motionTimer);
-  // A pause also commits keyboard input and drags that lose their change event.
-  motionTimer = setTimeout(checkMotionPreview, defer ? 160 : 0);
-  schedulePoseView();
-  if (startingPreview || !defer) updatePoseControls();
+  const request = { joint, value, revision: motionRevision };
+  if (motionBusy || requestedMotionDirection(request, pose[joint] ?? 0, motionBoundary)) pendingMotion = request;
+  // Native input supplies a requested value. Restore the confirmed thumb before the next paint.
+  updatePoseControls();
+  if (!motionBusy && pendingMotion) advanceMotion();
 }
 
-async function checkMotionPreview() {
-  if (motionTimer === null) return;
-  clearTimeout(motionTimer);
-  motionTimer = null;
-  pendingMotion = { target: previewPose, revision: motionRevision };
-  if (motionBusy) return;
+async function advanceMotion() {
   motionBusy = true;
   try {
     while (pendingMotion) {
       const request = pendingMotion;
       pendingMotion = null;
+      const from = pose[request.joint] ?? 0;
+      const direction = requestedMotionDirection(request, from, motionBoundary);
+      if (!direction) continue;
       const current = project;
       try {
         const start = absolutePose(current, pose);
-        const target = absolutePose(current, request.target);
-        const result = await (await projectApi('motion', { project: current, start, target })).json();
+        const target = { ...start, [request.joint]: (current.zero_pose[request.joint] ?? 0) + request.value };
+        const result = await (await projectApi('motion', { project: projectForMotionPreview(current), start, target })).json();
         if (request.revision !== motionRevision) continue;
-        pose = relativePose(current, result.pose);
-        if (request.target !== previewPose) continue;
-        previewPose = null;
+        const confirmed = relativePose(current, result.pose);
+        if (!motionResultMatchesTarget(request, from, confirmed[request.joint], pendingMotion)) continue;
+        pose = confirmed;
         schedulePoseView();
+        motionBoundary = null;
         if (result.blocked) {
           const contact = result.contacts[0];
-          toast(contact ? (result.initial_collision ? '起始姿态已有碰撞：' : '已停在碰撞边界：') +
-            contact.first_name + ' / ' + contact.second_name : '已到达关节限位。', true);
+          const label = contact ? (result.initial_collision ? '起始姿态已有碰撞' : '已停在碰撞边界') : '已到达关节限位';
+          motionBoundary = { joint: request.joint, direction, label };
+          toast(contact ? label + ' · ' + contact.first_name + ' / ' + contact.second_name : label, true);
         }
+        updatePoseControls();
       } catch (error) {
-        if (request.revision === motionRevision && request.target === previewPose) {
-          previewPose = null;
-          schedulePoseView();
+        if (request.revision === motionRevision && !pendingMotion) {
           toast('试转检查失败：' + error.message, true);
         }
       }
@@ -757,10 +769,11 @@ function selectReviewJoint(id) {
 }
 
 function poseRow(joint, index, linkNames) {
-  const [lower, upper] = poseRange(joint, project.zero_pose);
-  const value = (previewPose ?? pose)[joint.id] ?? 0;
+  const [lower, upper] = previewPoseRange(joint, project.zero_pose);
+  const value = pose[joint.id] ?? 0;
   const limits = ' min="' + lower + '" max="' + upper + '" step="any"';
   const linear = joint.type === 'prismatic';
+  const fullRotation = !linear && lower === -Math.PI && upper === Math.PI;
   const step = linear ? 0.002 : Math.PI / 18;
   const negative = Math.min(upper, Math.max(lower, -step));
   const positive = Math.min(upper, Math.max(lower, step));
@@ -771,10 +784,13 @@ function poseRow(joint, index, linkNames) {
     '<span class="pose-review-mark"></span></button><div class="pose-detail" id="pose-detail-' + index + '"' + (selected ? '' : ' hidden') + '>' +
     '<dl class="pose-joint-links"><div><dt>父 Link</dt><dd>' + esc(linkNames.get(joint.parent)) +
     '</dd></div><div><dt>子 Link</dt><dd>' + esc(linkNames.get(joint.child)) + '</dd></div></dl>' +
-    '<div class="pose-value"><span>相对零位</span><label class="pose-number"><input aria-label="' + name +
+    '<div class="pose-value"><span>相对零位' + (!linear ? ' <span class="pose-angle" data-pose-angle></span>' : '') +
+    '</span><label class="pose-number"><input aria-label="' + name +
     ' 数值" type="number" data-pose-number' + limits + ' value="' + Number(value.toFixed(6)) + '"><span>' +
     (linear ? 'm' : 'rad') + '</span></label></div><input aria-label="' + name + '" type="range"' + limits +
-    ' value="' + value + '" data-pose="' + esc(joint.id) + '"><div class="pose-nudge">' +
+    ' value="' + value + '" data-pose="' + esc(joint.id) + '">' +
+    (fullRotation ? '<div class="pose-scale" aria-hidden="true"><span>−180°</span><span>0°</span><span>+180°</span></div>' : '') +
+    '<div class="pose-nudge">' +
     '<button class="button secondary" data-nudge="' + (negative < 0 ? negative : '') + '">负向试转</button>' +
     '<button class="button secondary" data-nudge="' + (positive > 0 ? positive : '') + '">正向试转</button>' +
     (joint.type !== 'ball' ? '<button class="button secondary" data-reverse-axis>反转轴向</button>' : '') + '</div>' +
@@ -811,7 +827,7 @@ function renderPose(target) {
       auxiliary.map(joint => '<li>' + esc(joint.name) + ' · ' + (joint.type === 'fixed' ? '固定' : '随动') + '</li>').join('') +
       '</ul></details>' : '') + '</div>' +
     '<details class="inspector-section motion-settings"><summary>碰撞与行程设置</summary>' +
-    '<p class="subtle">开启检查后，松开滑杆时验证运动路径，有碰撞会停在首次接触边界。计算限位会更新关节行程。</p>' +
+    '<p class="subtle">开启检查后，拖动时逐段验证运动路径。滑杆和模型停在已确认可达的位置，遇到碰撞时可向反方向拖回。计算限位会更新关节行程。</p>' +
     '<button class="button secondary wide" id="generateCollisions">为所有 Link 生成碰撞体</button>' +
     '<button class="button secondary wide" id="calculateLimits">按碰撞体计算限位</button>' +
     select('CAD 装配重叠', 'assemblyPolicy', project.collision_assembly_policy ?? 'exclude',
@@ -868,7 +884,7 @@ function renderPose(target) {
       renderProgress();
     };
     for (const nudge of detail.querySelectorAll('[data-nudge]')) nudge.onclick = () => {
-      requestMotion({ [joint.id]: Number(nudge.dataset.nudge) });
+      requestMotion(joint.id, Number(nudge.dataset.nudge));
     };
     detail.querySelector('[data-reverse-axis]')?.addEventListener('click', () => {
       edit(() => reverseJointDirection(project, joint, pose));
@@ -877,16 +893,10 @@ function renderPose(target) {
   }
   target.querySelectorAll('[data-pose]').forEach(slider => {
     const number = slider.parentNode.querySelector('[data-pose-number]');
-    const show = defer => {
-      const value = slider.valueAsNumber;
-      number.value = Number(value.toFixed(6));
-      requestMotion({ [slider.dataset.pose]: value }, defer);
-    };
-    slider.oninput = () => show(true);
-    slider.onchange = checkMotionPreview;
+    slider.oninput = () => requestMotion(slider.dataset.pose, slider.valueAsNumber);
     number.onchange = () => {
       if (Number.isFinite(number.valueAsNumber)) slider.value = number.value;
-      show(false);
+      requestMotion(slider.dataset.pose, slider.valueAsNumber);
     };
   });
   $('#generateCollisions').onclick = () => {
@@ -1362,6 +1372,40 @@ async function importFiles(files) {
   } finally { loading = false; }
 }
 
+function openDiffDrive() {
+  const drive = project.diff_drive;
+  const candidates = project.joints.filter(joint => joint.type === 'continuous' && !joint.mimic);
+  const jointNames = ids => (ids ?? []).map(id => project.joints.find(joint => joint.id === id)?.name ?? id).join(', ');
+  const jointIds = value => value.split(/[,，]/).map(name => name.trim()).filter(Boolean).map(name => {
+    const joint = candidates.find(entry => entry.name === name);
+    if (!joint) throw new Error('请选择现有的独立连续旋转关节：' + name);
+    return joint.id;
+  });
+  formDialog('ROS 2 差速驱动', select('驱动方式', 'mode', drive ? 'diff' : 'none',
+    [['none', '关节位置轨迹'], ['diff', '差速轮式底座']]) +
+    '<p class="subtle">左右轮分别填写关节名，用逗号分隔。正转时两侧车轮都应向前滚动。</p>' +
+    field('左轮关节', 'left_joints', jointNames(drive?.left_joints)) +
+    field('右轮关节', 'right_joints', jointNames(drive?.right_joints)) +
+    field('左右轮中心距 (m)', 'wheel_separation', drive?.wheel_separation ?? '', 'number') +
+    field('车轮半径 (m)', 'wheel_radius', drive?.wheel_radius ?? '', 'number'), '应用', ({ mode, ...values }) => {
+      if (mode === 'diff') {
+        if (project.fixed_base) throw new Error('请先在模型设置中将仿真底座设为自由。');
+        values.left_joints = jointIds(values.left_joints);
+        values.right_joints = jointIds(values.right_joints);
+        const wheelJoints = [...values.left_joints, ...values.right_joints];
+        if (!values.left_joints.length || values.left_joints.length !== values.right_joints.length ||
+          new Set(wheelJoints).size !== wheelJoints.length) {
+          throw new Error('左右两侧需要指定相同数量的车轮，且关节不能重复。');
+        }
+        if (![values.wheel_separation, values.wheel_radius].every(value => Number.isFinite(value) && value > 0)) {
+          throw new Error('请填写正数轮距和轮半径。');
+        }
+      }
+      edit(() => { project.diff_drive = mode === 'diff' ? values : null; });
+      queueMicrotask(openExport);
+    });
+}
+
 function openExport() {
   if (!project) return;
   step = 'export';
@@ -1376,12 +1420,18 @@ function openExport() {
     '<label class="check-row"><input id="mergeMeshes" type="checkbox"' + (exportOptions.merge ? ' checked' : '') +
     '>每个 Link 合并导出的 STL 网格</label>' +
     '<label class="check-row"><input id="simplifyUrdf" type="checkbox" aria-describedby="simplifyUrdfHint"' +
-    (exportOptions.simplify_urdf ? ' checked' : '') + (exportOptions.formats.includes('urdf') ? '' : ' disabled') +
+    (exportOptions.simplify_urdf ? ' checked' : '') +
     '>精简 URDF 网格</label>' +
-    '<p class="subtle" id="simplifyUrdfHint">减少 URDF 视觉和碰撞网格的三角面，适合 Jetson Nano 等设备。细小几何细节可能减少。</p>' +
+    '<p class="subtle" id="simplifyUrdfHint">精简和 STL 合并设置也适用于 ROS 2 包。凸分解碰撞体保持分离。</p>' +
     '<div class="inline-actions"><button class="button secondary" id="verifyModel">' + icon('check') + '检查模型</button>' +
     '<button class="button secondary" id="testPose">' + icon('scan-line') + '在 3D 中试转</button>' +
     '<button class="button primary push" id="downloadModel">' + icon('download') + '下载模型 ZIP</button></div></section>' +
+    '<section><h4>ROS 2 仿真包</h4>' +
+    '<p class="subtle">包含 RViz 预览和 Gazebo 仿真启动文件，面向 ROS 2 Jazzy / Gazebo Harmonic。</p>' +
+    '<div class="inline-actions"><button class="button secondary" id="setDiffDrive">' +
+    (project.diff_drive ? '差速驱动已配置' : '差速驱动设置') + '</button>' +
+    '<button class="button secondary" id="verifyRos2">' + icon('check') + '检查 ROS 2 包</button>' +
+    '<button class="button primary push" id="downloadRos2">' + icon('download') + '下载 ROS 2 包</button></div></section>' +
     '<section class="training-panel"><div><div class="eyebrow">强化学习</div><h4>生成训练工程</h4>' +
     '<p class="subtle">生成关节姿态跟踪 PPO 示例，包含模型、训练脚本和运行说明。</p></div>' +
     select('训练框架', 'training', exportOptions.training, [['isaac', 'Isaac Lab'], ['mjlab', 'MJLab']]) +
@@ -1389,7 +1439,6 @@ function openExport() {
     '<div id="exportStatus" class="export-status" aria-live="polite" hidden></div></div>', 'export-dialog');
   dialog.querySelectorAll('[name="format"]').forEach(input => input.onchange = () => {
     exportOptions.formats = [...dialog.querySelectorAll('[name="format"]:checked')].map(element => element.value);
-    $('#simplifyUrdf').disabled = !exportOptions.formats.includes('urdf');
   });
   $('#mergeMeshes').onchange = event => { exportOptions.merge = event.currentTarget.checked; };
   $('#simplifyUrdf').onchange = event => { exportOptions.simplify_urdf = event.currentTarget.checked; };
@@ -1397,7 +1446,10 @@ function openExport() {
   $('#testPose').onclick = () => { inspector = 'pose'; dialog.close(); render(); };
   $('#verifyModel').onclick = () => verifyModel();
   $('#downloadModel').onclick = () => downloadExport();
-  $('#downloadTraining').onclick = () => downloadExport(exportOptions.training);
+  $('#setDiffDrive').onclick = openDiffDrive;
+  $('#verifyRos2').onclick = () => verifyModel(['ros2']);
+  $('#downloadRos2').onclick = () => downloadExport({ formats: ['ros2'] });
+  $('#downloadTraining').onclick = () => downloadExport({ training: exportOptions.training, formats: [] });
 }
 
 function showStatus(messages, error = false) {
@@ -1408,24 +1460,36 @@ function showStatus(messages, error = false) {
   target.textContent = messages.join('\n');
 }
 
-async function verifyModel() {
+async function verifyModel(formats = exportOptions.formats) {
+  const buttons = exportButtons();
+  buttons.forEach(button => { button.disabled = true; });
+  showStatus(['正在检查导出包…']);
   try {
-    const { formats, merge, simplify_urdf } = exportOptions;
+    const { merge, simplify_urdf } = exportOptions;
     const data = await (await projectApi('validate', { project, formats, merge, simplify_urdf })).json();
-    showStatus([...(data.errors.length ? data.errors : ['模型校验通过。']), ...data.warnings], Boolean(data.errors.length));
+    const success = formats.includes('ros2') ? 'ROS 2 包的本地检查通过。仿真启动步骤见包内 README.md。' : '模型校验通过。';
+    showStatus([...(data.errors.length ? data.errors : [success]), ...data.warnings], Boolean(data.errors.length));
   } catch (error) { showStatus([error.message], true); }
+  finally { buttons.forEach(button => { button.disabled = false; }); }
 }
 
-async function downloadExport(training = null) {
-  const buttons = [$('#downloadModel'), $('#downloadTraining')];
+function exportButtons() {
+  return ['verifyModel', 'verifyRos2', 'downloadModel', 'downloadRos2', 'downloadTraining', 'setDiffDrive']
+    .map(id => $('#' + id));
+}
+
+async function downloadExport({ training = null, formats = exportOptions.formats } = {}) {
+  const buttons = exportButtons();
   buttons.forEach(button => { button.disabled = true; });
   showStatus(['正在生成导出包…']);
   try {
-    const response = await projectApi('export', { project, formats: training ? [] : exportOptions.formats,
+    const response = await projectApi('export', { project, formats,
       merge: exportOptions.merge, simplify_urdf: !training && exportOptions.simplify_urdf, training });
     const filename = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'robot.zip';
     download(await response.blob(), filename);
-    showStatus([training ? '训练工程已生成。解压后查看 TRAINING.md。' : '模型已打包。']);
+    const message = training ? '训练工程已生成。解压后查看 TRAINING.md。' :
+      formats.includes('ros2') ? 'ROS 2 包已生成。解压后查看 README.md。' : '模型已打包。';
+    showStatus([message]);
   } catch (error) { showStatus([error.message], true); }
   finally { buttons.forEach(button => { button.disabled = false; }); }
 }

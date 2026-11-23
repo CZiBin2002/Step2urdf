@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { absolutePose, jointReviewGroup, relativePose, poseRange, reverseJointDirection } from '../frontend/motion.js';
+import {
+  absolutePose, jointReviewGroup, motionResultMatchesTarget, poseRange, previewPoseRange,
+  projectForMotionPreview, relativePose, requestedMotionDirection, reverseJointDirection,
+} from '../frontend/motion.js';
 
 test('repeated home changes preserve CAD endpoints and travel', () => {
   const joint = { id: 'j', type: 'revolute', lower: -2.9, upper: 2.9 };
@@ -19,6 +22,42 @@ test('prismatic limits translate without silently widening or clamping invalid l
   assert.deepEqual(poseRange({ id: 'j', type: 'prismatic', lower: 0.1, upper: 0.3 }, { j: 0.2 }),
     [-0.1, 0.3 - 0.2]);
   assert.deepEqual(poseRange({ id: 'j', type: 'revolute', lower: 1, upper: 2 }), [1, 2]);
+});
+
+test('custom rotational zero allows a symmetric 180-degree preview without changing saved limits', () => {
+  const joint = { id: 'j', type: 'revolute', lower: -0.8, upper: 1.4 };
+  assert.deepEqual(previewPoseRange(joint), [-0.8, 1.4]);
+  for (const home of [0, 0.45]) {
+    const project = { joints: [joint], zero_pose: { j: home } };
+    assert.deepEqual(previewPoseRange(joint, project.zero_pose), [-Math.PI, Math.PI]);
+    const [sweep] = projectForMotionPreview(project).joints;
+    assert.deepEqual([sweep.lower, sweep.upper], [home - Math.PI, home + Math.PI]);
+    assert.deepEqual([joint.lower, joint.upper], [-0.8, 1.4]);
+  }
+});
+
+test('motion preview retains limits for slide joints and mechanically coupled followers', () => {
+  const slide = { id: 's', type: 'prismatic', lower: 0.1, upper: 0.3 };
+  const follower = { id: 'f', type: 'revolute', lower: -0.5, upper: 0.5, mimic: { joint: 'j' } };
+  const project = { joints: [slide, follower], zero_pose: { s: 0.2 } };
+  assert.deepEqual(previewPoseRange(slide, project.zero_pose), poseRange(slide, project.zero_pose));
+  assert.deepEqual(projectForMotionPreview(project).joints, [slide, follower]);
+});
+
+test('a collision boundary blocks further motion in that direction and allows moving away', () => {
+  const boundary = { joint: 'yaw', direction: 1 };
+  assert.equal(requestedMotionDirection({ joint: 'yaw', value: 2 }, 1, boundary), 0);
+  assert.equal(requestedMotionDirection({ joint: 'yaw', value: 1 }, 1, boundary), 0);
+  assert.equal(requestedMotionDirection({ joint: 'yaw', value: 0.5 }, 1, boundary), -1);
+  assert.equal(requestedMotionDirection({ joint: 'pitch', value: 2 }, 1, boundary), 1);
+});
+
+test('in-flight checks cannot move past the latest drag target or against its direction', () => {
+  const request = { joint: 'yaw', value: 2 };
+  assert.equal(motionResultMatchesTarget(request, 0, 1, { joint: 'yaw', value: 1.5 }), true);
+  assert.equal(motionResultMatchesTarget(request, 0, 1, { joint: 'yaw', value: 0.5 }), false);
+  assert.equal(motionResultMatchesTarget(request, 0, 1, { joint: 'yaw', value: -0.5 }), false);
+  assert.equal(motionResultMatchesTarget(request, 0, 1, { joint: 'pitch', value: 1.5 }), false);
 });
 
 test('reversing the axis preserves home, travel and coupled motion', () => {

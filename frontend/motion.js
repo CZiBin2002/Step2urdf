@@ -7,6 +7,27 @@ export function poseRange(joint, reference = {}) {
   return [-Math.PI, Math.PI];
 }
 
+function hasCustomRotationZero(joint, reference) {
+  return joint.type === 'revolute' && !joint.mimic && Object.hasOwn(reference, joint.id);
+}
+
+export function previewPoseRange(joint, reference = {}) {
+  return hasCustomRotationZero(joint, reference) ? [-Math.PI, Math.PI] : poseRange(joint, reference);
+}
+
+export function projectForMotionPreview(project) {
+  const reference = project.zero_pose ?? {};
+  return {
+    ...project,
+    joints: project.joints.map(joint => {
+      if (!hasCustomRotationZero(joint, reference)) return joint;
+      const home = reference[joint.id];
+      // The collision sweep can cover the preview range without editing saved limits.
+      return { ...joint, lower: Math.min(joint.lower, home - Math.PI), upper: Math.max(joint.upper, home + Math.PI) };
+    }),
+  };
+}
+
 export function absolutePose(project, motion = {}) {
   return Object.fromEntries(project.joints.filter(joint => joint.type !== 'fixed' && !joint.mimic)
     .map(joint => [joint.id, (project.zero_pose?.[joint.id] ?? 0) + (motion[joint.id] ?? 0)]));
@@ -15,6 +36,20 @@ export function absolutePose(project, motion = {}) {
 export function relativePose(project, absolute) {
   return Object.fromEntries(Object.entries(absolute)
     .map(([key, value]) => [key, value - (project.zero_pose?.[key] ?? 0)]));
+}
+
+export function requestedMotionDirection(request, from, boundary) {
+  const delta = request.value - from;
+  if (Math.abs(delta) < 1e-9) return 0;
+  const direction = Math.sign(delta);
+  return boundary?.joint === request.joint && boundary.direction === direction ? 0 : direction;
+}
+
+export function motionResultMatchesTarget(request, from, confirmed, latest) {
+  if (!latest) return true;
+  if (latest.joint !== request.joint) return false;
+  const direction = Math.sign(request.value - from);
+  return (latest.value - from) * direction > 0 && (latest.value - confirmed) * direction >= -1e-9;
 }
 
 export function reverseJointDirection(project, joint, motion) {

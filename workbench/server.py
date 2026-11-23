@@ -33,11 +33,13 @@ FILE_LIMIT = 4096
 app = FastAPI(title="Step2URDF API")
 _scenes = OrderedDict()
 _scenes_lock = RLock()
+_prepared_ros2 = None
+_prepared_ros2_lock = RLock()
 
 
 class ExportRequest(Model):
     project: Project
-    formats: list[Literal["urdf", "mjcf", "usd"]]
+    formats: list[Literal["urdf", "ros2", "mjcf", "usd"]]
     merge: bool = False
     simplify_urdf: bool = False
     training: Literal["isaac", "mjlab"] | None = None
@@ -64,7 +66,7 @@ class LimitsRequest(Model):
 
 def collision_scene(job, project):
     # Motion coordinates and bounds do not change collision geometry or CAD frames.
-    topology = project.model_dump(exclude={"zero_pose", "world_origin", "world_rpy", "camera", "imu"})
+    topology = project.model_dump(exclude={"zero_pose", "world_origin", "world_rpy", "camera", "imu", "diff_drive"})
     for joint in topology["joints"]:
         for key in ("lower", "upper", "effort", "velocity", "damping", "friction"):
             joint.pop(key)
@@ -89,6 +91,20 @@ def job_path(job: str):
 
 def read_job(job: str):
     return json.loads(job_path(job).read_text(encoding="utf-8"))
+
+
+def ros2_export(job, request):
+    global _prepared_ros2
+    stat = job_path(job).stat()
+    key = (job, stat.st_mtime_ns, stat.st_size, request.model_dump_json())
+    with _prepared_ros2_lock:
+        if _prepared_ros2 is not None and _prepared_ros2[0] == key:
+            return _prepared_ros2[1]
+        bundle = export_zip(request.project, read_job(job)["parts"], request.formats, request.merge,
+                            simplify_urdf=request.simplify_urdf)
+        # A validation followed by a download can reuse one bounded in-memory package.
+        _prepared_ros2 = (key, bundle) if len(bundle) <= 64 * 1024 * 1024 else None
+        return bundle
 
 
 def persist(job: str, payload: dict):
@@ -235,6 +251,12 @@ def save_project(job: str, project: Project):
 
 @app.post("/api/projects/{job}/validate")
 def validate_project(job: str, request: ExportRequest):
+    if request.formats == ["ros2"] and request.training is None:
+        try:
+            with ZipFile(BytesIO(ros2_export(job, request))) as archive:
+                return {"errors": [], "warnings": json.loads(archive.read("validation.json"))["warnings"]}
+        except (ValueError, RuntimeError, KeyError) as error:
+            return {"errors": [str(error)], "warnings": []}
     errors, warnings = inspect_export(request.project, read_job(job)["parts"], request.formats, request.merge,
                                       simplify_urdf=request.simplify_urdf)
     return {"errors": errors, "warnings": warnings}
@@ -312,13 +334,18 @@ def export(job: str, request: ExportRequest):
     try:
         if not request.formats and not request.training:
             raise ValueError("请选择导出格式。")
-        result = export_zip(request.project, read_job(job)["parts"], request.formats, request.merge, request.training,
-                            simplify_urdf=request.simplify_urdf)
-    except (ValueError, RuntimeError) as error:
+        if request.formats == ["ros2"] and request.training is None:
+            result = ros2_export(job, request)
+        else:
+            result = export_zip(request.project, read_job(job)["parts"], request.formats, request.merge,
+                                request.training, simplify_urdf=request.simplify_urdf)
+    except (ValueError, RuntimeError, KeyError) as error:
         raise HTTPException(422, str(error)) from error
     name = identifier(request.project.name)
     suffix = f"-{request.training}-training" if request.training else ""
-    if request.simplify_urdf and "urdf" in request.formats:
+    if "ros2" in request.formats:
+        suffix += "-ros2-jazzy"
+    if request.simplify_urdf and {"ros2", "urdf"}.intersection(request.formats):
         suffix += "-simplified"
     return Response(result, media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{name}{suffix}.zip"'})

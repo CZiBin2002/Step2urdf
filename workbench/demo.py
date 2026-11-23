@@ -2,7 +2,7 @@ import numpy as np
 import trimesh
 from trimesh.geometry import align_vectors
 
-from .model import Joint, Link, Project
+from .model import DiffDrive, Joint, Link, Project
 from .step import mesh_part
 
 BLUE, DARK, CYAN, SILVER, GOLD = "#28516c", "#182e40", "#28b7ad", "#8b9faf", "#d99153"
@@ -17,20 +17,21 @@ def demo(name="arm"):
         project.links.append(link)
         return link
 
-    def add_part(link, title, mesh, location, color, rotation=None):
+    def add_part(link, title, mesh, location, color, rotation=None, collision=True):
         if rotation is not None:
             mesh.apply_transform(rotation)
         mesh.apply_translation(location)
-        part = mesh_part(title, [project.name, link.name, title], mesh.vertices, mesh.faces, color=color)
+        part = mesh_part(title, [project.name, link.name, title], mesh.vertices, mesh.faces,
+                         color=color, collision=collision)
         parts[part["id"]] = part
         link.parts.append(part["id"])
 
     def box(link, title, dims, location, color, rotation=None):
         add_part(link, title, trimesh.creation.box(extents=dims), location, color, rotation)
 
-    def cylinder(link, title, radius, height, location, color, axis=(0, 0, 1), sections=48):
+    def cylinder(link, title, radius, height, location, color, axis=(0, 0, 1), sections=48, *, collision=True):
         mesh = trimesh.creation.cylinder(radius=radius, height=height, sections=sections)
-        add_part(link, title, mesh, location, color, align_vectors([0, 0, 1], axis))
+        add_part(link, title, mesh, location, color, align_vectors([0, 0, 1], axis), collision)
 
     def beam(link, title, first, second, width, depth):
         delta = np.subtract(second, first)
@@ -54,19 +55,24 @@ def demo(name="arm"):
                                     anchor=anchor, axis=axis, lower=lower, upper=upper, effort=35, velocity=3))
 
     if name == "rover":
+        wheel_radius, wheel_separation = 0.088, 0.39
         base = add_link("base_link", (0, 0, 0.13))
         box(base, "Chassis", (0.51, 0.31, 0.085), (0, 0, 0.14), BLUE)
         box(base, "Deck", (0.39, 0.27, 0.03), (0, 0, 0.195), CYAN)
         box(base, "Control enclosure", (0.18, 0.15, 0.05), (-0.04, 0, 0.235), DARK)
         for x, axle in ((0.17, "front"), (-0.17, "rear")):
-            for y, side in ((0.195, "left"), (-0.195, "right")):
+            for side, y in (("left", wheel_separation / 2), ("right", -wheel_separation / 2)):
                 label = f"{axle}_{side}"
-                anchor = (x, y, 0.088)
+                anchor = (x, y, wheel_radius)
                 wheel = add_link(f"{label}_wheel", anchor)
-                cylinder(wheel, f"{label} tire", 0.088, 0.065, anchor, DARK, (0, 1, 0), 32)
-                cylinder(wheel, f"{label} rim", 0.061, 0.071, anchor, SILVER, (0, 1, 0))
-                cylinder(wheel, f"{label} hub", 0.024, 0.075, anchor, GOLD, (0, 1, 0))
+                wheel.collision = "mesh"
+                cylinder(wheel, f"{label} tire", wheel_radius, 0.065, anchor, DARK, (0, 1, 0), 32)
+                cylinder(wheel, f"{label} rim", 0.061, 0.071, anchor, SILVER, (0, 1, 0), collision=False)
+                cylinder(wheel, f"{label} hub", 0.024, 0.075, anchor, GOLD, (0, 1, 0), collision=False)
                 joint(f"{label}_axle", base, wheel, anchor, (0, 1, 0), "continuous")
+        project.diff_drive = DiffDrive(left_joints=["front_left_axle", "rear_left_axle"],
+                                       right_joints=["front_right_axle", "rear_right_axle"],
+                                       wheel_separation=wheel_separation, wheel_radius=wheel_radius)
     else:
         base = add_link("base_link", (0, 0, 0))
         cylinder(base, "Mounting plate", 0.135, 0.027, (0, 0, 0.014), DARK)
