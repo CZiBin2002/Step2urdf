@@ -14,6 +14,7 @@ from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.Bnd import Bnd_Box
 from OCP.GProp import GProp_GProps
 from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.gp import gp_Identity, gp_Translation
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Quantity import Quantity_Color
 from OCP.STEPCAFControl import STEPCAFControl_Reader
@@ -33,7 +34,7 @@ COLORS = ("#8faabd", "#39c3c3", "#405d73", "#ee9a53", "#a292d1", "#5c8de3", "#72
 
 
 def mesh_part(name, path, vertices, faces, *, color=None, volume=None, center=None,
-              inertia=None, cylinders=None, visual=True, collision=True):
+              inertia=None, cylinders=None, visual=True, collision=True, arrays=False):
     vertices = np.asarray(vertices, dtype=float)
     faces = np.asarray(faces, dtype=int)
     if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(faces) or not np.isfinite(vertices).all():
@@ -49,9 +50,10 @@ def mesh_part(name, path, vertices, faces, *, color=None, volume=None, center=No
             volume, center = np.prod(dimensions), bounds.mean(axis=0)
             squared = dimensions ** 2
             inertia = np.diag((sum(squared) - squared) / 12)
+    vertices = vertices.round(8)
     return {
         "id": uuid4().hex[:12], "name": name, "path": path,
-        "vertices": vertices.round(8).tolist(), "faces": faces.tolist(),
+        "vertices": vertices if arrays else vertices.tolist(), "faces": faces if arrays else faces.tolist(),
         "color": color or COLORS[0], "bounds": bounds.tolist(),
         "volume": float(volume), "center": [float(x) for x in center],
         "inertia_per_kg": [float(x) for x in tensor_values(inertia)],
@@ -68,7 +70,34 @@ def label_name(label, fallback):
     return fallback
 
 
-def triangulate(shape, name, path, color):
+def face_mesh(tri, transform, cache):
+    # Cache only the raw local triangulation. Placement, winding and index offsets
+    # belong to each occurrence. A new OCCT triangulation is a new cache key.
+    kind = transform.Form()
+    simple = kind in (gp_Identity, gp_Translation)
+    cached = cache.get(tri)
+    if cached is None:
+        triangles = np.asarray([tri.Triangle(i).Get() for i in range(1, tri.NbTriangles() + 1)],
+                               dtype=np.int64).reshape(-1, 3)
+        nodes = None
+    else:
+        nodes, triangles = cached
+    if simple:
+        if nodes is None:
+            nodes = np.asarray([tri.Node(i).Coord() for i in range(1, tri.NbNodes() + 1)]).reshape(-1, 3)
+        points = nodes if kind == gp_Identity else nodes + transform.TranslationPart().Coord()
+    else:
+        # Keep OCCT's operation order for rotations and compound placements.
+        points = np.asarray([tri.Node(i).Transformed(transform).Coord()
+                             for i in range(1, tri.NbNodes() + 1)]).reshape(-1, 3)
+    if len(triangles) >= 32 and len(cache) < 4096:
+        cache[tri] = nodes, triangles
+    return points, triangles
+
+
+def triangulate(shape, name, path, color, cache=None, arrays=False):
+    if cache is None:
+        cache = {}
     bounds = Bnd_Box()
     BRepBndLib.Add_s(shape, bounds)
     if bounds.IsVoid():
@@ -77,21 +106,19 @@ def triangulate(shape, name, path, color):
     deflection = min(max(float(np.max(ranges[1] - ranges[0])) / 500, 0.025), 0.5)
     BRepMesh_IncrementalMesh(shape, deflection, False, 0.22, True)
     vertices, faces, cylinders = [], [], []
+    offset = -1  # OCCT indexes nodes from one.
     explorer = TopExp_Explorer(shape, TopAbs_FACE)
     while explorer.More():
         face = TopoDS.Face_s(explorer.Current())
         location = TopLoc_Location()
         triangulation = BRep_Tool.Triangulation_s(face, location)
         if triangulation is not None:
-            transform = location.Transformation()
-            offset = len(vertices) - 1
-            for index in range(1, triangulation.NbNodes() + 1):
-                point = triangulation.Node(index).Transformed(transform)
-                vertices.append(tuple(value / 1000 for value in point.Coord()))
-            for index in range(1, triangulation.NbTriangles() + 1):
-                a, b, c = triangulation.Triangle(index).Get()
-                triangle = (a + offset, b + offset, c + offset)
-                faces.append(triangle[::-1] if face.Orientation() == TopAbs_REVERSED else triangle)
+            points, triangles = face_mesh(triangulation, location.Transformation(), cache)
+            vertices.append(points)
+            if face.Orientation() == TopAbs_REVERSED:
+                triangles = triangles[:, ::-1]
+            faces.append(triangles + offset)
+            offset += len(points)
         surface = BRepAdaptor_Surface(face)
         if surface.GetType() == GeomAbs_Cylinder and len(cylinders) < 100:
             cylinder = surface.Cylinder()
@@ -104,7 +131,7 @@ def triangulate(shape, name, path, color):
                 "axis": axis.tolist(), "radius": cylinder.Radius() / 1000,
             })
         explorer.Next()
-    if not faces:
+    if not any(map(len, faces)):
         return None
     volume_props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape, volume_props, True)
@@ -117,13 +144,21 @@ def triangulate(shape, name, path, color):
         volume = volume_mm3 * 1e-9
     else:
         volume, center, inertia = None, None, None
-    return mesh_part(name, path, vertices, faces, color=color, volume=volume, center=center,
+    return mesh_part(name, path, np.concatenate(vertices) / 1000, np.concatenate(faces),
+                     color=color, volume=volume, center=center, arrays=arrays,
                      inertia=inertia, cylinders=cylinders)
 
 
-def import_step(file: Path, name: str):
+def import_step(file: Path, name: str, *, arrays=False):
     document = TDocStd_Document(TCollection_ExtendedString("XmlXCAF"))
     reader = STEPCAFControl_Reader()
+    # Only geometry, assembly, names and colors are consumed below.
+    reader.SetGDTMode(False)
+    reader.SetViewMode(False)
+    reader.SetPropsMode(False)
+    reader.SetMatMode(False)
+    reader.SetMetaMode(False)
+    reader.SetLayerMode(False)
     if reader.ReadFile(str(file)) != IFSelect_RetDone or not reader.Transfer(document):
         raise ValueError("OpenCASCADE 无法读取此 STEP 文件。")
     tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
@@ -131,6 +166,7 @@ def import_step(file: Path, name: str):
     tool.GetFreeShapes(roots)
     parts = {}
     occurrences = Counter()
+    cache = {}
 
     def visit(instance, parent_location, parent_path):
         label = TDF_Label()
@@ -169,7 +205,7 @@ def import_step(file: Path, name: str):
             solids.Next()
         for index, leaf in enumerate(leaf_shapes or [shape]):
             title = f"{name} / {index + 1}" if len(leaf_shapes) > 1 else name
-            part = triangulate(leaf, title, path, hex_color or COLORS[len(parts) % len(COLORS)])
+            part = triangulate(leaf, title, path, hex_color or COLORS[len(parts) % len(COLORS)], cache, arrays)
             if part is not None:
                 parts[part["id"]] = part
 

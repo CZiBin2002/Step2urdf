@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 
 import numpy as np
+import orjson
 from fastapi import HTTPException
 
 
@@ -79,8 +80,16 @@ def summary(path):
 
 
 def create(path, data):
-    write_json(path, data)
-    write_json(path.with_suffix(".meta"), describe(data))
+    metadata = describe(data)
+    if any(isinstance(part["vertices"], np.ndarray) for part in data["parts"].values()):
+        # Vertices are finite float64, validated by mesh_part. Check remaining
+        # fields before using the NumPy encoder, which would turn NaN into null.
+        json.dumps(metadata, allow_nan=False)
+        with atomic_file(path) as stream:
+            stream.write(orjson.dumps(data, option=orjson.OPT_SERIALIZE_NUMPY))
+    else:
+        write_json(path, data)
+    write_json(path.with_suffix(".meta"), metadata)
 
 
 # Serialize cold conversions so concurrent clients don't parse the same large file twice.

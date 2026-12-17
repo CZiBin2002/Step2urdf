@@ -277,7 +277,7 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form(""),
                                    default=None)
                 if selected is None:
                     raise ValueError("未找到 STEP、URDF、MJCF、USD 或 Step2URDF 工程文件。")
-                parts, project = import_model(selected, assets)
+                parts, project = import_model(selected, assets, arrays=True)
                 payload = create_job(parts, project, selected.name)
         if compact:
             storage.write_mesh(storage.snapshot(CACHE, payload["id"]), payload)
@@ -286,7 +286,11 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form(""),
         raise HTTPException(422, str(error)) from error
     publish({"type": "import", "phase": "done", "job": payload["id"], "name": payload["source"],
              "source": x_step_client or ""})
-    return storage.describe(payload) if compact else payload
+    if compact:
+        return storage.describe(payload)
+    # The snapshot already contains the complete v1 response, including the
+    # original float64 coordinates. Avoid encoding millions of numbers twice.
+    return FileResponse(storage.snapshot(CACHE, payload["id"]), media_type="application/json")
 
 
 @app.put("/api/projects/{job}")

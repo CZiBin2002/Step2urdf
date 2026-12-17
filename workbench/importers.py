@@ -400,10 +400,10 @@ def import_usd(file, files):
     return parts, project
 
 
-def import_model(file: Path, files: list[Path]):
+def import_model(file: Path, files: list[Path], *, arrays=False):
     suffix = file.suffix.lower()
     if suffix in {".stp", ".step"}:
-        return import_step(file, file.stem)
+        return import_step(file, file.stem, arrays=arrays)
     if suffix == ".urdf":
         return import_urdf(file, files)
     if suffix in {".xml", ".mjcf"}:
