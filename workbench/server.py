@@ -14,11 +14,13 @@ from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
+from . import storage
 from .demo import demo
+from .reach import Assembly, Scan, fit_template
 from .exporters import export_zip, inspect_export
 from .importers import MODEL_TYPES, import_model
 from .model import Model, Project, frame, identifier, properties, tensor_values
@@ -141,33 +143,14 @@ class AxisRequest(Model):
     child: str
 
 
-def read_job(job: str):
-    if not re.fullmatch("[a-f0-9]{32}", job):
-        raise HTTPException(404, "项目不存在。")
-    path = CACHE / f"{job}.json"
-    if not path.is_file():
-        raise HTTPException(404, "项目不存在。")
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def persist(job: str, payload: dict):
-    CACHE.mkdir(parents=True, exist_ok=True)
-    target = CACHE / f"{job}.json"
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile("w", dir=CACHE, delete=False, encoding="utf-8") as staging:
-            path = Path(staging.name)
-            json.dump(payload, staging, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        path.replace(target)
-    finally:
-        if path is not None:
-            path.unlink(missing_ok=True)
+def read_job(job: str, *, compact=False):
+    return storage.read(storage.snapshot(CACHE, job), compact=compact)
 
 
 def create_job(parts, project, source):
     job = uuid4().hex
     payload = {"version": 1, "id": job, "source": source, "parts": parts, "project": project.model_dump()}
-    persist(job, payload)
+    storage.create(CACHE / f"{job}.json", payload)
     return payload
 
 
@@ -237,15 +220,29 @@ def projects():
     if not CACHE.exists():
         return []
     found = []
-    for path in sorted(CACHE.glob("*.json"), key=lambda file: file.stat().st_mtime, reverse=True)[:30]:
-        data = read_job(path.stem)
-        found.append({"id": data["id"], "name": data["project"]["name"], "source": data["source"]})
+    for path in sorted(CACHE.glob("*.json"), key=storage.modified, reverse=True)[:30]:
+        if re.fullmatch("[a-f0-9]{32}", path.stem):
+            found.append(storage.summary(path))
     return found
 
 
 @app.get("/api/projects/{job}")
-def get_project(job: str):
-    return read_job(job)
+def get_project(job: str, compact: bool = False):
+    path = storage.snapshot(CACHE, job)
+    if compact:
+        return storage.read(path, compact=True, preview=True)
+    if storage.edited(path).exists():
+        return Response(json.dumps(storage.read(path), ensure_ascii=False, separators=(",", ":")),
+                        media_type="application/json")
+    return FileResponse(path, media_type="application/json")
+
+
+@app.get("/api/projects/{job}/mesh")
+def get_mesh(job: str):
+    path = storage.snapshot(CACHE, job)
+    storage.read(path, compact=True, mesh=True)
+    return FileResponse(path.with_suffix(".mesh"), media_type="application/octet-stream",
+                        headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @app.post("/api/demo/{sample}")
@@ -259,7 +256,7 @@ def new_demo(sample: Literal["arm", "rover"], x_step_client: str | None = Header
 
 @app.post("/api/import")
 def upload(files: list[UploadFile] = File(...), preferred: str = Form(""),
-           x_step_client: str | None = Header(default=None)):
+           x_step_client: str | None = Header(default=None), compact: bool = False):
     label = Path(files[0].filename or "模型").name if files else "模型"
     publish({"type": "import", "phase": "start", "name": label, "source": x_step_client or ""})
     try:
@@ -282,24 +279,56 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form(""),
                     raise ValueError("未找到 STEP、URDF、MJCF、USD 或 Step2URDF 工程文件。")
                 parts, project = import_model(selected, assets)
                 payload = create_job(parts, project, selected.name)
+        if compact:
+            storage.write_mesh(storage.snapshot(CACHE, payload["id"]), payload)
     except (ValueError, RuntimeError, BadZipFile, KeyError, IndexError, TypeError, OSError, SyntaxError, ValidationError) as error:
         publish({"type": "import", "phase": "error", "name": label, "message": str(error), "source": x_step_client or ""})
         raise HTTPException(422, str(error)) from error
     publish({"type": "import", "phase": "done", "job": payload["id"], "name": payload["source"],
              "source": x_step_client or ""})
-    return payload
+    return storage.describe(payload) if compact else payload
 
 
 @app.put("/api/projects/{job}")
 def save_project(job: str, project: Project, x_step_client: str | None = Header(default=None)):
-    payload = read_job(job)
-    before = payload["project"]
+    before = read_job(job, compact=True)["project"]
     after = project.model_dump(mode="json")
-    payload["project"] = after
-    persist(job, payload)
+    storage.write_json(storage.edited(storage.snapshot(CACHE, job)), after)
     messages, focus = describe_project_change(before, after)
     publish({"type": "project", "job": job, "source": x_step_client or "", "messages": messages, "focus": focus})
     return {"saved": True}
+
+
+# A compiled BVH owns mutable collision objects. Serialize the queries, keep only the last model.
+reach_lock = Lock()
+reach_cache = None
+
+
+@app.post("/api/projects/{job}/reach")
+def test_reach(job: str, request: Scan):
+    global reach_cache
+    if not re.fullmatch("[a-f0-9]{32}", job) or not (CACHE / f"{job}.json").is_file():
+        raise HTTPException(404, "工程不存在。")
+    key = (job, (CACHE / f"{job}.json").stat().st_mtime_ns, request.project.model_dump_json())
+    with reach_lock:
+        try:
+            if not reach_cache or reach_cache[0] != key:
+                reach_cache = None
+                reach_cache = (key, Assembly(request.project, read_job(job)["parts"]))
+            return reach_cache[1].scan(request)
+        except (ValueError, KeyError, IndexError, StopIteration) as exc:
+            raise HTTPException(422, str(exc) or "请检查装配和关节。") from exc
+        except ImportError as exc:
+            raise HTTPException(503, "请安装 requirements.txt 中的 python-fcl 和 scipy。") from exc
+
+
+@app.post("/api/projects/{job}/template/{reference}")
+def apply_template(job: str, reference: str):
+    with reach_lock:
+        try:
+            return fit_template(read_job(reference), read_job(job))
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/projects/{job}/validate")
@@ -311,7 +340,7 @@ def validate_project(job: str, request: ExportRequest):
 
 @app.post("/api/projects/{job}/properties")
 def mass_properties(job: str, project: Project):
-    parts = read_job(job)["parts"]
+    parts = read_job(job, compact=True)["parts"]
     result = {}
     joints = {joint.child: joint for joint in project.joints}
     for link in project.links:
@@ -325,18 +354,18 @@ def mass_properties(job: str, project: Project):
 
 @app.post("/api/projects/{job}/structure")
 def get_structure(job: str, project: Project):
-    return structure(project, read_job(job)["parts"])
+    return structure(project, read_job(job, compact=True)["parts"])
 
 
 @app.post("/api/projects/{job}/suggestions")
 def suggest(job: str, project: Project):
-    return propose_links(structure(project, read_job(job)["parts"]))
+    return propose_links(structure(project, read_job(job, compact=True)["parts"]))
 
 
 @app.post("/api/projects/{job}/axes")
 def axes(job: str, request: AxisRequest):
     try:
-        return axis_suggestions(structure(request.project, read_job(job)["parts"]), request.parent, request.child)
+        return axis_suggestions(structure(request.project, read_job(job, compact=True)["parts"]), request.parent, request.child)
     except (ValueError, KeyError) as error:
         raise HTTPException(422, str(error)) from error
 

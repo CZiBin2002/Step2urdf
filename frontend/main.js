@@ -1,3 +1,4 @@
+import { reachPanel } from './reach.js';
 import {
   ArrowDownToLine, ArrowRight, Box, Check, ChevronDown, CircleHelp, CloudUpload,
   Download, Eye, EyeOff, FileCode, Folder, FolderOpen, GitBranch, Layers3, Link2,
@@ -66,6 +67,7 @@ const localJobs = new Set();
 let remoteChain = Promise.resolve();
 let remoteActive = false;
 let viewer;
+let releaseReach;
 try {
   viewer = new Viewer($('#canvasHost'), selectPart);
 } catch {
@@ -159,7 +161,28 @@ function history(undoing) {
   cacheProject();
 }
 
+async function hydrate(data) {
+  if (!data.meshLayout) return data; // Older servers and built-in demos send full JSON.
+  const buffer = await (await api('/projects/' + data.id + '/mesh')).arrayBuffer();
+  if (buffer.byteLength !== data.meshBytes) throw new Error('网格数据不完整，请重新打开工程。');
+  for (const [key, [offset, vertices, faces]] of Object.entries(data.meshLayout)) {
+    data.parts[key].vertices = new Float32Array(buffer, offset, vertices * 3);
+    data.parts[key].faces = new Uint32Array(buffer, offset + vertices * 12, faces * 3);
+  }
+  return data;
+}
+
+async function fetchProject(id, reuse = false) {
+  const data = await (await api('/projects/' + id + '?compact=true')).json();
+  if (reuse && job?.id === id && sameMeshes(data.parts)) {
+    data.parts = parts;
+    return data;
+  }
+  return hydrate(data);
+}
+
 function load(data) {
+  releaseReach?.(); releaseReach = null;
   localJobs.add(data.id);
   job = data;
   project = data.project;
@@ -366,10 +389,30 @@ const linkOptions = () => project.links.map(link => [link.id, link.name]);
 const stat = (label, value) => '<div><span>' + label + '</span><strong>' + value + '</strong></div>';
 
 function renderInspector() {
+  releaseReach?.(); releaseReach = null;
   if (!project) return;
   for (const button of document.querySelectorAll('[data-inspect]')) button.classList.toggle('active', button.dataset.inspect === inspector);
   const target = $('#inspector-body');
-  if (inspector === 'ai') {
+  if (inspector === 'reach') {
+    releaseReach = reachPanel({
+      target, project, id: job.id, viewer,
+      request: async (path, data) => (await projectApi(path, data)).json(),
+      show: values => viewer?.sync(project, {
+        kind: 'reach', parts: new Set(), hidden, hiddenLinks, pose: values, highlight: false, collisions: false,
+      }),
+      restore: syncView,
+      adopt: next => {
+        edit(() => {
+          project = next;
+          pose = {};
+          treeTab = 'links';
+          selection = { kind: 'links', id: project.links[0].id };
+        });
+        viewer?.fit();
+      },
+    });
+    return;
+  } else if (inspector === 'ai') {
     renderAI(target);
   } else if (inspector === 'pose') {
     renderPose(target);
@@ -880,9 +923,11 @@ function download(blob, name) {
 async function saveProject() {
   if (!job) return;
   try {
+    const { id } = job;
+    const name = project.name;
     await cacheProject(false);
-    const data = JSON.stringify({ ...job, project });
-    download(new Blob([data], { type: 'application/json' }), project.name + '.cad2urdf.json');
+    const backup = await api('/projects/' + id);
+    download(await backup.blob(), name + '.cad2urdf.json');
     toast('工程已保存到缓存并下载。');
   } catch (error) { toast(error.message, true); }
 }
@@ -916,7 +961,7 @@ async function openImport() {
     list.innerHTML = cached.length ? cached.map(item => '<button data-cache="' + esc(item.id) + '">' +
       icon('folder') + '<span>' + esc(item.name) + '</span></button>').join('') : '<span class="subtle">暂无已保存工程</span>';
     list.querySelectorAll('button').forEach(button => button.onclick = async () => {
-      try { load(await (await api('/projects/' + button.dataset.cache)).json()); }
+      try { load(await fetchProject(button.dataset.cache)); }
       catch (error) { toast(error.message, true); }
     });
     paintIcons();
@@ -965,7 +1010,7 @@ async function importFiles(files) {
   const label = (main?.path ?? newFiles[0].path).split(/[/\\]/).pop();
   setBusy('正在导入 ' + label, '正在上传并解析几何与装配。大 STEP 可能需要几分钟，请不要关闭页面。');
   await paintFrame();
-  if (!dialog.open) await openImport();
+  if (!dialog.open) void openImport();
   const status = $('#importMessage');
   const body = new FormData();
   const augment = latestFiles.length && newFiles.some(item => item.path.includes('/')) &&
@@ -982,7 +1027,9 @@ async function importFiles(files) {
     status.textContent = '正在解析几何与装配结构…';
   }
   try {
-    load(await (await api('/import', 'POST', body)).json());
+    const data = await (await api('/import?compact=true', 'POST', body)).json();
+    setBusy('正在显示模型…', '正在读取网格并生成三维视图。');
+    load(await hydrate(data));
     latestFiles = [];
     preferredModel = '';
     toast('模型已导入。');
@@ -1220,7 +1267,7 @@ async function applyRemote(event) {
       return;
     }
     try {
-      showRemoteProject(await (await api('/projects/' + event.job)).json(),
+      showRemoteProject(await fetchProject(event.job, true),
         { messages: ['已导入 ' + event.name] });
     } finally {
       if (remoteActive) { loading = false; remoteActive = false; setBusy(null); }
@@ -1228,7 +1275,7 @@ async function applyRemote(event) {
     return;
   }
   if ((event.type === 'project' || event.type === 'project_opened') && !loading) {
-    showRemoteProject(await (await api('/projects/' + event.job)).json(), event);
+    showRemoteProject(await fetchProject(event.job, true), event);
   }
 }
 
@@ -1243,13 +1290,19 @@ function watchRemote() {
 paintIcons();
 $('#busy').addEventListener('cancel', event => event.preventDefault());
 watchRemote();
-const previous = localStorage.getItem('step2urdf.last');
+const initial = new URLSearchParams(location.search);
+const requested = initial.get('project');
+const previous = /^[0-9a-f]{32}$/.test(requested) ? requested : localStorage.getItem('step2urdf.last');
 try {
   if (!previous) await loadDemo('arm');
   else {
     setBusy('正在载入上次的模型…', '正在读取缓存并生成网格，大模型会停留在这一步。');
     await paintFrame();
-    load(await (await api('/projects/' + previous)).json());
+    load(await fetchProject(previous));
+    if (initial.get('reach') === '1') {
+      inspector = 'reach';
+      renderInspector();
+    }
   }
 } catch {
   await loadDemo('arm');

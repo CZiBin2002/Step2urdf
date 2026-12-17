@@ -93,6 +93,8 @@ URDF 的关节树需要一个根 Link，每个子 Link 只能有一个父关节�
 
 CAD、工程缓存和生成文件默认保存在本机。工作台缓存目录为 `.projects/`，可用 **保存工程** 将项目备份到其他位置。
 
+缓存中的同名文件属于一个工程。原始 `.json` 保存完整精度的导入数据，`.edit` 保存最新编辑配置，请一起保留。复制整个缓存目录或通过界面下载的 `.cad2urdf.json` 都能保留编辑结果。派生的 `.index`、`.meta` 和 `.mesh` 可在服务停止时清理，下次访问会自动生成。旧工程初次访问需要生成缓存，之后打开时浏览器只读取元数据和二进制显示网格。
+
 ## 接入 AI
 
 点击顶部 **MCP 接入**。对话框里是当前网站的接入说明，点 **复制给 AI** 即可。默认不设置 Token。
@@ -146,3 +148,25 @@ def suggest_links(structure: dict) -> list[dict]:
 前端位于 `frontend/`，转换与导出服务位于 `workbench/`。启动后端后，在另一个终端执行 `npm.cmd run dev`，打开 Vite 打印的地址。后端运行时，可访问 [本地 API 文档](http://127.0.0.1:18765/docs)。
 
 交互流程参考 [StackForce CAD2URDF](https://cad2urdf.stackforce.cc/upload?workbenchEmbed=1)。Step2URDF 的工程文件独立保存。训练配置参考 [Isaac Lab](https://github.com/isaac-sim/IsaacLab) 和 [MJLab](https://github.com/mujocolab/mjlab) 的公开接口。
+
+## 在 WSL 中验证 XR 机械臂抓取
+
+首次运行时，在启用 systemd 的 WSL 中准备 Python 虚拟环境和前端。已有环境只需更新依赖并重新构建前端。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r mcp/requirements.txt
+npm ci
+npm run build
+bash start-local.sh
+```
+
+WSL 重启后运行 `bash start-local.sh`。工作台位于 http://127.0.0.1:18765/ ，MCP 位于 http://127.0.0.1:18766/mcp ，工具名为 `check_grasp`。两个进程都只监听本机。停止时运行 `systemctl --user stop step2urdf-mcp-local step2urdf-local`。
+
+在“配置 Link / 关节”中打开“抓取验证”。用已配置的 XR 五轴竖直零位工程测算一次，展开“验证条件与装配模板”可指定下次导入使用的模板。新 STEP 尚未分组时点“匹配装配”，核对 CAD 坐标下的平移量再应用。模板适用于车身改形或机械臂整体平移，要求零件清单、装配方向和轴系一致。更换连杆、增加零件或调整轴向后请重新核对分组和转轴。输入地址 `/?project=<本地工程ID>&reach=1` 可以直接打开验证。
+
+蓝色点云来自无台面时的静态姿态采样。红绿点显示车体正前方 40 mm 方块的完整路径检查，每 5 mm 一点。距离从车体原点量到方块中心，前倾角从竖直向下量起。对比台面时保持方块与台边的距离不变，台面随目标位置移动。计算使用当前关节限位和 STEP 三角网格，固定腕滚转，采用单一肘部构型。按离散姿态检查接近、下降、夹持、提升和转运，按原路返回。排除相邻连杆与联动两指之间的碰撞，并假定闭合后可靠夹持。没有通过点只表示此路径与采样条件下未通过。该结果不能代替实测行程、接触力、连续碰撞检查或动力学验证。
+
+运行 `.venv/bin/python -m unittest discover -s tests` 检查逆解、腕关节限位与装配模板匹配。
+
+金色标尺表示停车时沿车体 X 轴的水平净距。地面场景量到方块近面，台面场景量到台边。车头取 base_link 最前端。输入实测净距可估算到当前选点还差多少，正向接近会减小净距。选点前后余量来自同一段连续通过的采样点，假定横向与航向对正，并允许机械臂根据目标位置重新求解。它不代表固定轨迹能容忍同等的定位误差。比较不同台面时统一显示车头到方块近面的距离。

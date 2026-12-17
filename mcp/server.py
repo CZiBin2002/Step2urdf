@@ -66,7 +66,7 @@ async def fetch_url(url: str) -> tuple[str, bytes]:
 async def load_job(job: str) -> dict:
     if not JOB_PATTERN.fullmatch(job or ""):
         raise RuntimeError(f"无效的工程 ID：{job!r}（应为 32 位十六进制，来自 import_model/create_demo 返回）")
-    return (await api("GET", f"/api/projects/{job}")).json()
+    return (await api("GET", f"/api/projects/{job}?compact=true")).json()
 
 
 async def save_job(job: str, payload: dict) -> dict:
@@ -183,7 +183,7 @@ async def import_model(source: str, filename: str = "", preferred: str = "") -> 
         name, data = read_source(source)
     if filename:
         name = filename
-    response = await api("POST", "/api/import",
+    response = await api("POST", "/api/import?compact=true",
                          files=[("files", (name, data, "application/octet-stream"))],
                          data={"preferred": preferred})
     payload = response.json()
@@ -453,6 +453,18 @@ async def validate(job: str, formats: list[str] = ["urdf"], merge: bool = False,
     body = {"project": payload["project"], "formats": formats, "merge": merge,
             "simplify_urdf": simplify_urdf, "training": training}
     return (await api("POST", f"/api/projects/{job}/validate", json=body)).json()
+
+
+@mcp.tool()
+async def check_grasp(job: str, height: int = 0, angle: float = 20, lift: int = 55,
+                      inset: int = 45, distance: int | None = None) -> dict:
+    """在当前 XR 装配直接验证抓取 40 mm 方块。高度、升程、台边内缩及车体原点到方块的距离用 mm，前倾角用度。仅进行运动学与网格碰撞检查。"""
+    project = (await load_job(job))["project"]
+    body = dict(project=project, height=height, angle=angle, lift=lift, inset=inset, distance=distance)
+    result = (await api("POST", f"/api/projects/{job}/reach", json=body)).json()
+    return dict(metrics=result["metrics"], valid_mm=[s["x"] for s in result["tested"] if not s["reason"]],
+                selected=result["selected"], margin_deg=(result["route"] or {}).get("margin"),
+                tested=result["tested"])
 
 
 @mcp.tool()

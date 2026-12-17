@@ -8,3 +8,6 @@ python-multipart>=0.0.18,<1
 trimesh>=4.6,<5
 usd-core>=25,<27
 uvicorn>=0.34,<1
+
+python-fcl>=0.7,<0.8
+scipy>=1.13,<2

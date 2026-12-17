@@ -127,8 +127,12 @@ export class Viewer {
     this.model.clear();
     for (const part of Object.values(parts)) {
       const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(part.vertices.flat(), 3));
-      geometry.setIndex(part.faces.flat());
+      geometry.setAttribute('position', part.vertices instanceof Float32Array
+        ? new THREE.BufferAttribute(part.vertices, 3)
+        : new THREE.Float32BufferAttribute(part.vertices.flat(), 3));
+      geometry.setIndex(part.faces instanceof Uint32Array
+        ? new THREE.BufferAttribute(part.faces, 1)
+        : part.faces.flat());
       geometry.computeVertexNormals();
       geometry.computeBoundingBox();
       const material = new THREE.MeshStandardMaterial({ color: part.color, metalness: 0.32, roughness: 0.38,
