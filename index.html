@@ -12,7 +12,7 @@
   <header class="header">
     <div class="brand"><span class="brand-icon"><i data-lucide="box"></i></span><div><strong>Step2URDF</strong><small>CAD WORKBENCH</small></div></div>
     <span class="header-divider"></span>
-    <div class="active-project"><i data-lucide="folder"></i><span id="projectName">正在载入</span></div>
+    <div class="active-project"><i data-lucide="folder"></i><span id="projectName">未打开工程</span></div>
     <div class="top-actions">
       <button id="undo" class="icon-button" title="撤销 (Ctrl+Z)" aria-label="撤销"><i data-lucide="undo-2"></i></button>
       <button id="redo" class="icon-button" title="重做 (Ctrl+Y)" aria-label="重做"><i data-lucide="redo-2"></i></button>
@@ -45,7 +45,16 @@
       </div>
       <div class="view-axes" aria-label="Z 轴朝上"><span class="z">Z</span><span class="x">X</span><span class="y">Y</span></div>
       <div class="view-hint"><i data-lucide="mouse"></i>拖动旋转 <b>·</b> 滚轮缩放 <b>·</b> 右键平移</div>
-      <div id="viewMessage" class="view-message">正在载入示例模型…</div>
+      <div id="startProject" hidden>
+        <i data-lucide="cloud-upload"></i>
+        <h1>拖入模型开始建模</h1>
+        <p>STEP / STP · URDF · MJCF · USD · ZIP · 工程文件</p>
+        <div class="inline-actions">
+          <button class="button primary" id="startFile">选择文件</button>
+          <button class="button secondary" id="startImport">打开工程与示例</button>
+        </div>
+      </div>
+      <div id="viewMessage" class="view-message" hidden></div>
     </section>
     <aside class="inspector" aria-label="属性与建议">
       <div class="panel-title"><i data-lucide="sliders-horizontal"></i><h2>检查器</h2><button id="help" class="icon-button" aria-label="帮助" title="帮助"><i data-lucide="circle-help"></i></button></div>
@@ -53,7 +62,14 @@
       <div id="inspector-body" class="inspector-body"></div>
     </aside>
   </main>
-  <footer class="footer"><span><span class="status-dot"></span> 本地工作区</span><span class="footer-meta" id="counts">—</span><span class="footer-right">Z-UP <b>·</b> 米 / 弧度 <b>·</b> <span id="sourceLabel">等待模型</span></span></footer>
+  <section id="console" aria-label="命令控制台" hidden>
+    <pre id="consoleOutput" role="log">输入 help 查看命令，按 ↑ 或 ↓ 浏览历史。</pre>
+    <form id="commandForm"><label for="commandInput">step2urdf ›</label>
+      <input id="commandInput" autocomplete="off" spellcheck="false" placeholder="project current">
+      <button type="submit" class="text-button">执行 ↵</button>
+    </form>
+  </section>
+  <footer class="footer"><button hidden id="toggleConsole" aria-expanded="false" aria-controls="console" title="显示或隐藏命令控制台 (Ctrl + `)">❯_ 控制台</button><span><span class="status-dot"></span> 本地工作区</span><span class="footer-meta" id="counts">—</span><span class="footer-right">Z-UP <b>·</b> 米 / 弧度 <b>·</b> <span id="sourceLabel">等待模型</span></span></footer>
   <dialog id="dialog" aria-labelledby="dialogTitle"></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <dialog id="busy" class="busy">

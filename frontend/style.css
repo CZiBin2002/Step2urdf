@@ -368,3 +368,32 @@ input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 .parking #actual-gap::placeholder { color:#95a6b5; }
 .parking output { font-size:12px; }
 .parking output:empty { display:none; }
+
+#toggleConsole { color: var(--accent); background: transparent; border: 0; font: inherit; padding: 3px 5px; }
+#toggleConsole[aria-expanded=true], #toggleConsole:hover { background: var(--accent-dark); border-radius: 4px; }
+#console { background: var(--top); border-block: 1px solid var(--border); }
+#console, #commandInput { font: 12px/1.6 Consolas, "Microsoft YaHei UI", monospace; }
+#consoleOutput { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; margin: 0; height: clamp(90px, 17vh, 200px); padding: 8px 18px; color: #b3c7d8; font: inherit; }
+#commandForm { display: flex; gap: 10px; align-items: center; padding: 4px 18px; border-top: 1px solid var(--border); background: var(--panel); color: var(--accent); }
+#commandInput { flex: 1; min-width: 0; padding: 4px; background: transparent; border: 0; color: var(--text); }
+#commandInput:focus-visible { outline: 1px solid #2d645f; }
+
+.empty .workspace { display: flex; }
+.empty .viewport { flex: 1; }
+.empty :is(.explorer, .inspector, .view-tools, .view-hint, .view-axes, .viewport-title) { display: none; }
+.empty .view-message { top: auto; bottom: 8%; }
+#startProject {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; text-align: center; gap: 12px; padding: 20px;
+  background: radial-gradient(ellipse at center, #111a24 5%, #111a24eb 26%, #111a2440 82%);
+}
+.viewport.drag::after {
+  content: '松开以导入模型'; position: absolute; inset: 0; display: grid; place-items: center;
+  pointer-events: none; color: var(--text); font-size: 20px; font-weight: 600;
+  background: #193f3eee; box-shadow: inset 0 0 0 2px var(--accent);
+}
+#startProject > svg { width: 50px; height: 50px; color: var(--accent); stroke-width: 1.45; }
+#startProject h1 { margin: 4px 0 0; font-size: clamp(22px, 2.1vw, 30px); font-weight: 600; }
+#startProject p { color: #a8b8c7; font-size: 13px; }
+#startProject .inline-actions { justify-content: center; margin-top: 14px; }
+#startProject button { padding: 0 20px; min-height: 38px; }

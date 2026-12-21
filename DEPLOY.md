@@ -5,7 +5,7 @@
 ```
 docker compose
 ├── workbench  端口 18765  网页工作台 + REST API（含 OpenCASCADE/USD/MuJoCo，镜像约 2.5GB）
-└── mcp        端口 18766  MCP 服务（Streamable HTTP），把 REST 封装成 18 个 tools 供 AI 调用
+└── mcp        端口 18766  MCP 服务（Streamable HTTP），把 REST 封装成 19 个 tools 供 AI 调用
                  两个容器共享 ./data 目录
 ```
 
@@ -62,6 +62,7 @@ docker compose down                # 停止（data/ 数据保留）
 | `suggest_links` / `suggest_axes` | AI 辅助：Link 划分建议 / 圆柱面转轴候选 |
 | `compute_mass` | 几何+密度计算质量/质心/惯量并写回 |
 | `set_zero_pose` | 关节零位（弧度/米，导出时自动换算） |
+| `check_grasp` | XR 五轴机械臂抓取范围和路径验证，距离用毫米、前倾角用度 |
 | `validate` | 导出前校验（关节树、限位、惯量、格式约束） |
 | `export_model` | 导出 ZIP 到 `data/exports/`（或 base64），支持 urdf/mjcf/usd + 精简减面 + Isaac/MJLab 训练工程 |
 

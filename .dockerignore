@@ -8,7 +8,10 @@ dist
 data
 __pycache__
 *.pyc
-mcp
+/src-tauri
+/release
+/engine
+/bin
 docker-compose.yml
 Dockerfile
 .dockerignore

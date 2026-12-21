@@ -1,0 +1,35 @@
+{
+  "productName": "Step2URDF",
+  "version": "0.3.0",
+  "identifier": "com.step2urdf.desktop",
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../engine/": "engine/",
+      "../bin/": "bin/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "installerHooks": "installer.nsh",
+        "compression": "zlib"
+      }
+    }
+  }
+}

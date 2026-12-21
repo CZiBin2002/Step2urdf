@@ -219,6 +219,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+/release/
+/src-tauri/target/
+/src-tauri/gen/
 /node_modules/
 /.projects/
 /exports/

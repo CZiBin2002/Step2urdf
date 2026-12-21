@@ -17,7 +17,8 @@ services:
 
   mcp:
     build:
-      context: ./mcp
+      context: .
+      dockerfile: mcp/Dockerfile
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
     image: step2urdf/mcp:latest

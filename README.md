@@ -2,11 +2,100 @@
 
 Step2URDF 是本地或局域网运行的机器人 CAD 工作台。导入 STEP 装配后，可以在 3D 视图中把零件分成刚体（Link），配置关节、零位和整机朝向，再导出 URDF、MJCF、USD 或强化学习工程。AI 通过 MCP 操作同一份工程，已打开的页面会显示这些修改。
 
-## v0.2.0
+## Windows 桌面版
 
-新增可选的 **精简 URDF 网格** 导出，用于减少 Jetson Nano 等设备需要加载的三角面。已有用户拉取更新后，重新运行 `start.cmd` 即可安装新增依赖并构建前端。
+从 [GitHub Releases](https://github.com/ceoifung/Step2urdf/releases) 下载 Windows x64 的 `Step2URDF_*_x64-setup.exe`。安装包包含 Tauri 2 工作台、Python 运行环境、命令行和可选的 MCP 服务。安装后无需单独配置 Python、Node.js 或 WSL。如果系统缺少 WebView2，安装时需要联网获取运行时。
 
-## 安装与启动
+1. 启动 Step2URDF。初始工作区为空，不会自动创建示例或打开旧工程。
+2. 拖入模型，或点 **打开工程与示例** 选择本地缓存、Atlas R6 或 Scout 4WD。
+3. 新开一个 PowerShell 窗口运行 `step2urdf --help`。如果终端还没刷新 PATH，可直接使用安装目录下的 `bin\step2urdf.exe`。
+
+桌面版把工程放在 `%LOCALAPPDATA%\Step2URDF\projects`。本地引擎使用动态端口，关闭窗口后自动退出。桌面版和单独运行的 Web 服务各自维护缓存，使用 **保存工程** 导出的 `.cad2urdf.json` 可以在两者之间迁移。
+
+## 命令行
+
+### 让窗口跟随命令操作
+
+保持桌面窗口打开，在 PowerShell 进入一个可写目录后运行下列命令。第一条命令会创建一个新的示例工程。要操作已打开的机器人，跳过第一条，并把 `base_yaw` 换成自己的关节名或 ID。
+
+```powershell
+step2urdf demo arm
+step2urdf project current
+step2urdf joint list
+step2urdf joint set base_yaw --angle 30deg
+step2urdf pose get
+step2urdf view fit
+step2urdf view screenshot -o .\preview.png
+step2urdf pose reset
+step2urdf project set --name Atlas_Test
+step2urdf undo
+step2urdf redo
+step2urdf validate --format urdf mjcf usd
+step2urdf save -o .\Atlas_Test.cad2urdf.json
+step2urdf export --format urdf --merge --simplify -o .\Atlas_Test.zip
+```
+
+**试转只改变当前预览。** `joint set` 不会写入零位。需要保留姿态时，在检查器里选择 **将当前姿态设为零位**。角度默认使用弧度，试转也接受 `30deg`。滑动关节使用米。截图保存 3D 视口，试转、截图、视角调整、撤销和重做需要目标工程在窗口中打开。
+
+点桌面窗口左下角的 **控制台** 或按 Ctrl + 反引号。在窗口内直接输入 `joint list`、`pose get`、`view top` 或 `help`，无需加 `step2urdf`。上下方向键浏览历史，`clear` 清屏。读写本地文件、运行脚本和管理 MCP 使用外部终端。
+
+### 导入和编辑自己的模型
+
+```powershell
+step2urdf import "D:\CAD\机械臂.step"
+step2urdf parts list --json
+step2urdf link suggest
+step2urdf project list
+```
+
+用 `parts list` 返回的实际 ID 替换下例中的 `p1`、`p2`、`p3`。下面的锚点和轴向只用于说明命令格式，实际数值需按模型确认。
+
+```powershell
+step2urdf link create base_link --parts p1 p2
+step2urdf link create arm_link --parts p3
+step2urdf link update arm_link --density 1200 --collision box
+step2urdf joint create shoulder --parent base_link --child arm_link --type revolute --anchor 0 0 0.1 --axis 0 0 1
+step2urdf joint update shoulder --lower -1.2 --upper 1.2
+step2urdf mass
+step2urdf validate --format urdf
+step2urdf export --format urdf mjcf usd -o .\robot.zip
+```
+
+- `project use <工程ID>` 切换工作台打开的工程。名称唯一时也可以用名称。指定单次操作的工程可用 `step2urdf --job <工程ID> joint list`。
+- `link assign <Link> --parts <零件ID> ...` 会把零件从原 Link 转移到指定 Link。`link delete <Link>` 会一并删除引用它的关节和闭链约束。
+- `step2urdf grasp check --height 100 --angle 20 --lift 55 --distance 300 --json` 用于已配置的 XR 五轴机械臂。这里的距离参数使用毫米，前倾角使用度。
+- `--json` 输出单行 JSON。命令成功时退出码为 0，运行或校验失败时返回非零值。输出文件已存在时会拒绝覆盖，请改用新文件名。
+
+### 无界面运行和 Python 脚本
+
+`-b` 在独立临时工作区处理文件，无需打开窗口或启动 Web/MCP。输入文件保持不变，进程结束后临时编辑会清除。要保留修改，在脚本中显式保存或导出。可用 `:demo:` 代替路径来测试内置机械臂。
+
+```powershell
+step2urdf -b .\Atlas_Test.cad2urdf.json validate --format urdf
+step2urdf -b .\Atlas_Test.cad2urdf.json --export urdf -o .\offline.zip
+step2urdf -b :demo: -P .\examples\robot.py
+```
+
+最后一条在仓库根目录运行，会创建 `Atlas_Test.zip`，请先确认目标文件名可用。安装包内也包含 [robot.py](examples/robot.py)，位于安装目录的 `engine\examples`。单独运行 `step2urdf -P .\edit.py` 会操作正在使用的工程。脚本以当前用户权限执行，只运行你信任的脚本。
+
+```python
+from step2urdf import current_project
+
+robot = current_project()
+print(robot.run("joint", "list"))
+robot.call("update_project", name="Robot_A")
+robot.run("save", "-o", "Robot_A.cad2urdf.json")
+```
+
+`run` 按参数调用 CLI，`call` 使用与 MCP 同名的 Python 操作。两者都返回 Python 数据。可以在脚本名后用 `--` 传递自定义参数。
+
+### 连接 Web 或启用桌面 MCP
+
+- 连接独立运行的 Web 服务时显式指定地址，例如 `step2urdf --url http://127.0.0.1:18765 project list`。未指定地址时，CLI 自动连接当前用户的桌面实例。多个页面共用 Web 服务时，建议用 `--job` 明确指定工程。
+- 桌面 MCP 默认关闭。点 **MCP 接入 → 启动 MCP**，或运行 `step2urdf mcp start`。桌面 MCP 使用 `http://127.0.0.1:18768/mcp` 和 Bearer Token。`mcp status` 可查看连接信息，`mcp stop` 停止服务。连接信息包含密钥，请勿发到公开日志。桌面 MCP 导出目录为 `%LOCALAPPDATA%\Step2URDF\data\exports`。
+- 桌面窗口与 CLI 同时编辑时会检查工程版本。如果收到 409 冲突提示，请重新读取最新工程后再提交。
+
+## 从源码运行 Web 版
 
 以下命令适用于 Windows PowerShell。先安装 Git、64 位 Python 3.13 和 Node.js 22.12 或更新的受支持版本。安装后可用 `python --version` 和 `node --version` 检查环境。
 
@@ -18,13 +107,15 @@ cd Step2urdf
 
 也可以在资源管理器中双击 `start.cmd`。脚本会准备 `.venv`、安装依赖、构建前端并启动服务。前端依赖清单未变时，脚本会复用已安装的包。如果现有 `.venv` 无法运行，脚本会将它备份为 `venv.bak` 后重建。
 
-服务启动后，在浏览器打开 [本地工作台](http://127.0.0.1:18765/)。首次打开会载入 Atlas R6 示例。按 Ctrl+C 可停止服务。修改前端后，重启 `start.cmd` 即可重新构建。
+服务启动后，在浏览器打开 [本地工作台](http://127.0.0.1:18765/)。默认显示空工作区。按 Ctrl+C 可停止服务。修改前端后，重启 `start.cmd` 即可重新构建。
 
 用 Docker 部署到本机或 NAS 时，按 [DEPLOY.md](DEPLOY.md) 构建。网页在 `18765`，MCP 在 `18766`。
 
 ## 使用教程
 
 ### 先用示例试转
+
+在 **导入模型 → 内置示例** 中选择 Atlas R6 机械臂。
 
 1. 打开右侧 **检查器 → 试转**，拖动一个关节的滑杆。3D 视图会显示该关节带动的 Link。
 2. 点击 **回到零位**，再打开 **测试与导出**。
@@ -91,11 +182,11 @@ URDF 的关节树需要一个根 Link，每个子 Link 只能有一个父关节�
 - **导入 URDF 时提示缺少网格。** 选择包含主文件与网格的目录或 ZIP，保留原来的资源相对路径。
 - **导出提示有未分配零件。** 在 **零件 → 仅显示未分配零件** 中检查遗漏，并把希望导出的零件分配到 Link。
 
-CAD、工程缓存和生成文件默认保存在本机。工作台缓存目录为 `.projects/`，可用 **保存工程** 将项目备份到其他位置。
+CAD、工程缓存和生成文件默认保存在本机。从源码启动的 Web 工作台默认缓存目录为 `.projects/`，可用 **保存工程** 将项目备份到其他位置。
 
 缓存中的同名文件属于一个工程。原始 `.json` 保存完整精度的导入数据，`.edit` 保存最新编辑配置，请一起保留。复制整个缓存目录或通过界面下载的 `.cad2urdf.json` 都能保留编辑结果。派生的 `.index`、`.meta` 和 `.mesh` 可在服务停止时清理，下次访问会自动生成。旧工程初次访问需要生成缓存，之后打开时浏览器只读取元数据和二进制显示网格。
 
-## 接入 AI
+## Web 版接入 AI
 
 点击顶部 **MCP 接入**。对话框里是当前网站的接入说明，点 **复制给 AI** 即可。默认不设置 Token。
 
@@ -170,3 +261,40 @@ WSL 重启后运行 `bash start-local.sh`。工作台位于 http://127.0.0.1:187
 运行 `.venv/bin/python -m unittest discover -s tests` 检查逆解、腕关节限位与装配模板匹配。
 
 金色标尺表示停车时沿车体 X 轴的水平净距。地面场景量到方块近面，台面场景量到台边。车头取 base_link 最前端。输入实测净距可估算到当前选点还差多少，正向接近会减小净距。选点前后余量来自同一段连续通过的采样点，假定横向与航向对正，并允许机械臂根据目标位置重新求解。它不代表固定轨迹能容忍同等的定位误差。比较不同台面时统一显示车头到方块近面的距离。
+
+## 构建 Windows 安装包
+
+需要 Windows x64、PowerShell 7.3 或更新版本、Node.js 22.12+、Python 3.13、Rust stable MSVC 和 Visual Studio 2022 或更新版本的 C++ 桌面开发工具。请一并安装 x64 MSVC 运行库文件和 Windows SDK。
+
+在仓库根目录运行以下命令。构建脚本会在临时目录组装内置 Python、锁定依赖、前端资源、独立 CLI 和 Tauri 主程序。生成的 NSIS 安装包和 SHA-256 校验文件保存在 `release/`。
+
+```powershell
+./packaging/windows/build.ps1
+Get-FileHash .\release\*.exe -Algorithm SHA256
+```
+
+Windows 依赖由 [requirements.lock](packaging/windows/requirements.lock) 锁定。修改后端或 MCP 依赖后，需要在 Python 3.13 Windows x64 环境同步更新锁文件及哈希。开发时可用 `python -m step2urdf --url http://127.0.0.1:18765 project list` 调试 CLI。
+
+### 验证桌面构建
+
+先运行 `python -m unittest discover -s tests` 检查模型、存储、关节与 CLI 操作。要复测空启动、拖放导入和双向同步，请在装有 Playwright 的开发环境中运行以下命令。将路径替换成实际安装目录。测试会自动启动独立的后端和临时工程缓存。
+
+```powershell
+python -m playwright install chromium --only-shell
+python tests/web_import_smoke.py --stage "$env:LOCALAPPDATA\Step2URDF"
+```
+
+### 手动测试 Windows 安装包
+
+在 GitHub 的 **Actions → Windows installer** 中选择 **Run workflow**。手动运行会读取 `src-tauri/tauri.conf.json` 的版本号，构建安装包并执行测试。通过后可在该次运行的 **Artifacts** 中下载 `Step2URDF-Windows-x64`，保留 7 天。手动测试不会创建标签或 Release。
+
+### 通过 Git 标签发布
+
+先把包含 [Windows 发布工作流](.github/workflows/windows-release.yml) 的提交推到 GitHub。确认仓库已启用 Actions，并允许工作流使用 `contents: write` 创建 Release。以下以 `v0.3.0` 为例，选择尚未使用的正式版本号。
+
+```bash
+git tag -a v0.3.0 -m "Step2URDF 0.3.0"
+git push origin v0.3.0
+```
+
+推送 `v主版本.次版本.修订号` 标签后，Windows 工作流会用标签中的版本号构建安装包、运行单元测试、拖放导入回归测试和后台 Python 导出示例。全部通过后会自动创建 GitHub Release，附带 `Step2URDF_0.3.0_x64-setup.exe` 和对应的 `.sha256` 文件。普通分支推送不会发布。当前工作流未配置 Windows 代码签名。

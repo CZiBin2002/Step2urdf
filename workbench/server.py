@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import tempfile
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -34,6 +35,70 @@ LOOP: asyncio.AbstractEventLoop | None = None
 LISTENERS: list[asyncio.Queue] = []
 LISTENER_LOCK = Lock()
 app = FastAPI(title="Step2URDF API")
+edit_lock = Lock()
+active_job = None
+view_requests: dict[str, tuple[str, asyncio.Future]] = {}
+
+
+def revision(project):
+    encoded = json.dumps(project, sort_keys=True, separators=(",", ":")).encode()
+    return '"' + sha256(encoded).hexdigest() + '"'
+
+
+def with_revision(data):
+    return dict(data, revision=revision(data["project"]))
+
+
+def activate(job):
+    global active_job
+    active_job = job
+
+
+@app.get("/api/session")
+def session():
+    return {"job": active_job, "desktop": getattr(app.state, "desktop", False)}
+
+
+@app.post("/api/session/active/{job}")
+def use_project(job: str, notify: bool = True, x_step_client: str | None = Header(default=None)):
+    storage.snapshot(CACHE, job)
+    activate(job)
+    if notify:
+        publish({"type": "project_opened", "job": job, "source": x_step_client or ""})
+    return session()
+
+
+class ViewAction(Model):
+    action: Literal["pose", "reset", "fit", "top", "screenshot", "get", "undo", "redo"]
+    joint: str | None = None
+    value: float | None = None
+
+
+@app.post("/api/projects/{job}/view")
+async def control_view(job: str, command: ViewAction):
+    if job != active_job or not LISTENERS:
+        raise HTTPException(409, "请在工作台打开目标工程。")
+    key = uuid4().hex
+    future = asyncio.get_running_loop().create_future()
+    view_requests[key] = (job, future)
+    try:
+        publish(dict(type="view", job=job, request=key, **command.model_dump()))
+        result = await asyncio.wait_for(future, 15)
+        if result.get("error"):
+            raise HTTPException(422, str(result["error"]))
+        return result
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "3D 窗口未响应。请确认目标工程已打开。")
+    finally:
+        view_requests.pop(key, None)
+
+
+@app.post("/api/projects/{job}/view/{key}")
+async def finish_view(job: str, key: str, result: dict):
+    pending = view_requests.get(key)
+    if pending and pending[0] == job and not pending[1].done():
+        pending[1].set_result(result)
+    return {"received": True}
 
 
 @app.on_event("startup")
@@ -151,6 +216,7 @@ def create_job(parts, project, source):
     job = uuid4().hex
     payload = {"version": 1, "id": job, "source": source, "parts": parts, "project": project.model_dump()}
     storage.create(CACHE / f"{job}.json", payload)
+    activate(job)
     return payload
 
 
@@ -230,7 +296,7 @@ def projects():
 def get_project(job: str, compact: bool = False):
     path = storage.snapshot(CACHE, job)
     if compact:
-        return storage.read(path, compact=True, preview=True)
+        return with_revision(storage.read(path, compact=True, preview=True))
     if storage.edited(path).exists():
         return Response(json.dumps(storage.read(path), ensure_ascii=False, separators=(",", ":")),
                         media_type="application/json")
@@ -251,7 +317,7 @@ def new_demo(sample: Literal["arm", "rover"], x_step_client: str | None = Header
     payload = create_job(parts, project, "内置示例")
     publish({"type": "project_opened", "job": payload["id"], "name": project.name,
              "source": x_step_client or "", "messages": ["已打开示例 " + project.name]})
-    return payload
+    return with_revision(payload)
 
 
 @app.post("/api/import")
@@ -287,20 +353,24 @@ def upload(files: list[UploadFile] = File(...), preferred: str = Form(""),
     publish({"type": "import", "phase": "done", "job": payload["id"], "name": payload["source"],
              "source": x_step_client or ""})
     if compact:
-        return storage.describe(payload)
+        return with_revision(storage.describe(payload))
     # The snapshot already contains the complete v1 response, including the
     # original float64 coordinates. Avoid encoding millions of numbers twice.
     return FileResponse(storage.snapshot(CACHE, payload["id"]), media_type="application/json")
 
 
 @app.put("/api/projects/{job}")
-def save_project(job: str, project: Project, x_step_client: str | None = Header(default=None)):
-    before = read_job(job, compact=True)["project"]
+def save_project(job: str, project: Project, x_step_client: str | None = Header(default=None),
+                 if_match: Annotated[str | None, Header()] = None):
     after = project.model_dump(mode="json")
-    storage.write_json(storage.edited(storage.snapshot(CACHE, job)), after)
+    with edit_lock:
+        before = read_job(job, compact=True)["project"]
+        if if_match and if_match != revision(before):
+            raise HTTPException(409, "工程已被其他客户端修改，请刷新后重试。")
+        storage.write_json(storage.edited(storage.snapshot(CACHE, job)), after)
     messages, focus = describe_project_change(before, after)
     publish({"type": "project", "job": job, "source": x_step_client or "", "messages": messages, "focus": focus})
-    return {"saved": True}
+    return {"saved": True, "revision": revision(after)}
 
 
 # A compiled BVH owns mutable collision objects. Serialize the queries, keep only the last model.

@@ -63,6 +63,12 @@ let exportOptions = { formats: ['urdf'], merge: false, simplify_urdf: false, tra
 
 const dialog = $('#dialog');
 const clientId = randomUUID();
+const bootstrap = new URLSearchParams(location.hash.slice(1)).get('desktop');
+if (bootstrap) {
+  sessionStorage.setItem('desktop', bootstrap);
+  window.history.replaceState(null, '', location.pathname + location.search);
+}
+const desktop = sessionStorage.getItem('desktop');
 const localJobs = new Set();
 let remoteChain = Promise.resolve();
 let remoteActive = false;
@@ -74,8 +80,10 @@ try {
   $('#viewMessage').textContent = '此设备无法初始化 WebGL，仍可编辑结构和导出模型。';
 }
 
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, revision) {
   const headers = { 'X-Step-Client': clientId };
+  if (desktop) headers.Authorization = 'Bearer ' + desktop;
+  if (revision) headers['If-Match'] = revision;
   if (body && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
   const response = await fetch('/api' + path, {
     method,
@@ -122,7 +130,11 @@ function cacheProject(reportError = true) {
   if (!job) return;
   const path = '/projects/' + job.id;
   const data = clone(project);
-  saveRequest = saveRequest.catch(() => {}).then(() => api(path, 'PUT', data));
+  const current = job;
+  saveRequest = saveRequest.catch(() => {}).then(async () => {
+    const result = await api(path, 'PUT', data, current.revision);
+    current.revision = (await result.json()).revision;
+  });
   if (reportError) {
     saveRequest.catch(error => toast('无法保存到缓存：' + error.message, true));
   }
@@ -204,7 +216,8 @@ function load(data) {
   aiResult = null;
   axisOptions = [];
   massProperties = {};
-  localStorage.setItem('step2urdf.last', job.id);
+  setEmpty(false);
+  api('/session/active/' + job.id + '?notify=false', 'POST').catch(error => toast(error.message, true));
   viewer?.load(parts);
   $('#viewMessage').hidden = Boolean(viewer);
   if (dialog.open) dialog.close();
@@ -932,6 +945,20 @@ async function saveProject() {
   } catch (error) { toast(error.message, true); }
 }
 
+function configureDrop(drop) {
+  drop.ondragover = event => { event.preventDefault(); drop.classList.add('drag'); };
+  drop.ondragleave = () => drop.classList.remove('drag');
+  drop.ondrop = async event => {
+    event.preventDefault();
+    event.stopPropagation();
+    drop.classList.remove('drag');
+    const items = [...event.dataTransfer.items];
+    const files = [...event.dataTransfer.files];
+    try { await importFiles(await droppedFiles(items, files)); }
+    catch (error) { toast(error.message, true); }
+  };
+}
+
 async function openImport() {
   modal('导入模型', '<div class="dialog-body"><div class="drop-area" id="dropArea">' + icon('cloud-upload') +
     '<strong>拖放模型或资源 ZIP</strong><span>STEP / STP · URDF · MJCF · USD · 工程文件</span><div class="inline-actions">' +
@@ -942,17 +969,7 @@ async function openImport() {
     '<section><h4>本地工程缓存</h4><div id="cachedProjects" class="cache-list">正在读取…</div></section></div></div>', 'import-dialog');
   $('#pickFiles').onclick = () => $('#modelInput').click();
   $('#pickFolder').onclick = () => $('#folderInput').click();
-  const drop = $('#dropArea');
-  drop.ondragover = event => { event.preventDefault(); drop.classList.add('drag'); };
-  drop.ondragleave = () => drop.classList.remove('drag');
-  drop.ondrop = async event => {
-    event.preventDefault();
-    drop.classList.remove('drag');
-    const items = [...event.dataTransfer.items];
-    const files = [...event.dataTransfer.files];
-    try { await importFiles(await droppedFiles(items, files)); }
-    catch (error) { toast(error.message, true); }
-  };
+  configureDrop($('#dropArea'));
   dialog.querySelectorAll('[data-demo]').forEach(button => button.onclick = () => loadDemo(button.dataset.demo));
   try {
     const cached = await (await api('/projects')).json();
@@ -1010,8 +1027,8 @@ async function importFiles(files) {
   const label = (main?.path ?? newFiles[0].path).split(/[/\\]/).pop();
   setBusy('正在导入 ' + label, '正在上传并解析几何与装配。大 STEP 可能需要几分钟，请不要关闭页面。');
   await paintFrame();
-  if (!dialog.open) void openImport();
-  const status = $('#importMessage');
+  // Direct drops and the start screen's file picker only need the progress overlay.
+  const status = dialog.open ? $('#importMessage') : null;
   const body = new FormData();
   const augment = latestFiles.length && newFiles.some(item => item.path.includes('/')) &&
     (!main || !newFiles.some(item => /\.(step|stp|urdf|usd[ac]?|mjcf)$/i.test(item.path)));
@@ -1165,6 +1182,10 @@ async function copyText(text) {
 }
 
 function openMcpAccess() {
+  if (desktop) {
+    desktopMcp('status').catch(error => toast(error.message, true));
+    return;
+  }
   const text = mcpInstructions();
   const skill = location.origin + '/skill/step2urdf-upload.zip';
   modal('MCP 接入', '<div class="dialog-body"><p class="subtle">把下面的内容复制给 AI，配置 MCP。上传技能是通用 Agent Skill，解压到所用客户端的 skills 目录，文件夹名保持 step2urdf-upload。</p>' +
@@ -1214,11 +1235,13 @@ function sameMeshes(nextParts) {
 function showRemoteProject(data, event) {
   const focus = event.focus;
   if (job?.id === data.id && sameMeshes(data.parts)) {
+    if (job.revision && job.revision === data.revision) return;
+    undo.push(clone(project));
+    if (undo.length > 100) undo.shift();
     job = data;
     project = data.project;
     project.zero_pose ??= {};
     parts = data.parts;
-    undo = [];
     redo = [];
     pose = {};
     massProperties = {};
@@ -1245,6 +1268,14 @@ function showRemoteProject(data, event) {
 
 async function applyRemote(event) {
   if (event.source === clientId) return;
+  if (event.type === 'view') {
+    if (event.job !== job?.id) return;
+    let output;
+    try { output = await controlView(event); }
+    catch (error) { output = { error: error.message }; }
+    await api('/projects/' + event.job + '/view/' + event.request, 'POST', output);
+    return;
+  }
   if (event.type === 'import' && event.phase === 'start') {
     if (loading) return;
     loading = true;
@@ -1280,7 +1311,7 @@ async function applyRemote(event) {
 }
 
 function watchRemote() {
-  const source = new EventSource('/api/events');
+  const source = new EventSource('/api/events' + (desktop ? '?session=' + encodeURIComponent(desktop) : ''));
   source.onmessage = message => {
     const event = JSON.parse(message.data);
     remoteChain = remoteChain.then(() => applyRemote(event)).catch(error => toast(error.message, true));
@@ -1291,24 +1322,151 @@ paintIcons();
 $('#busy').addEventListener('cancel', event => event.preventDefault());
 watchRemote();
 const initial = new URLSearchParams(location.search);
-const requested = initial.get('project');
-const previous = /^[0-9a-f]{32}$/.test(requested) ? requested : localStorage.getItem('step2urdf.last');
-try {
-  if (!previous) await loadDemo('arm');
-  else {
-    setBusy('正在载入上次的模型…', '正在读取缓存并生成网格，大模型会停留在这一步。');
+if (desktop) setupConsole();
+function setEmpty(empty) {
+  document.body.classList.toggle('empty', empty);
+  $('#startProject').hidden = !empty;
+  document.querySelectorAll('#undo, #redo, #saveProject, #openExport, [data-step]:not([data-step="import"])')
+    .forEach(button => { button.disabled = empty; });
+  if (empty) {
+    $('#projectName').textContent = '未打开工程';
+    $('#viewMessage').hidden = Boolean(viewer);
+    document.querySelectorAll('[data-step]').forEach(button =>
+      button.classList.toggle('active', button.dataset.step === 'import'));
+  }
+}
+
+setEmpty(true);
+configureDrop($('#viewport'));
+$('#startFile').onclick = () => $('#modelInput').click();
+$('#startImport').onclick = openImport;
+// A CLI import may have finished while the desktop WebView was starting.
+const requested = initial.get('project') || (desktop && (await (await api('/session')).json()).job);
+if (requested) {
+  try {
+    if (!/^[0-9a-f]{32}$/.test(requested)) throw new Error('工程 ID 无效。');
+    setBusy('正在打开工程…', '正在读取模型和网格。');
     await paintFrame();
-    load(await fetchProject(previous));
+    load(await fetchProject(requested));
     if (initial.get('reach') === '1') {
       inspector = 'reach';
       renderInspector();
     }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setBusy(null);
   }
-} catch {
-  await loadDemo('arm');
-} finally {
-  setBusy(null);
 }
-if (!job) {
-  $('#viewMessage').textContent = '无法连接转换服务。请启动本地服务后重新加载。';
+
+async function controlView(event) {
+  if (!viewer) throw new Error('当前设备无法显示 3D 视图。');
+  switch (event.action) {
+    case 'pose': {
+      const joint = project.joints.find(item => item.id === event.joint);
+      if (!joint || joint.type === 'fixed' || joint.mimic || !Number.isFinite(event.value)) {
+        throw new Error('请选择可独立运动的关节并输入有效数值。');
+      }
+      const value = event.value + (project.zero_pose[joint.id] ?? 0);
+      if (['revolute', 'prismatic'].includes(joint.type) && (value < joint.lower || value > joint.upper)) {
+        throw new Error('超出关节限位。');
+      }
+      pose[joint.id] = event.value;
+      selection = { kind: 'joints', id: joint.id };
+      inspector = 'pose';
+      step = 'configure';
+      render();
+      break;
+    }
+    case 'undo':
+    case 'redo':
+      if (!(event.action === 'undo' ? undo : redo).length) throw new Error('没有可用的历史记录。');
+      history(event.action === 'undo');
+      await saveRequest;
+      break;
+    case 'reset': resetPose(); break;
+    case 'fit':
+    case 'top': viewer.fit(event.action === 'top'); break;
+    case 'screenshot': {
+      const { renderer, scene, camera } = viewer;
+      renderer.render(scene, camera);
+      return { png: renderer.domElement.toDataURL('image/png').split(',')[1] };
+    }
+  }
+  return { job: job.id, pose, name: project.name };
+}
+
+function setupConsole() {
+  const toggle = $('#toggleConsole');
+  const panel = $('#console');
+  const input = $('#commandInput');
+  const out = $('#consoleOutput');
+  const entries = [];
+  let index = 0;
+  toggle.hidden = false;
+  toggle.onclick = () => {
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', !panel.hidden);
+    if (!panel.hidden) input.focus();
+  };
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey && event.code === 'Backquote' && !dialog.open) {
+      event.preventDefault();
+      toggle.click();
+    }
+  });
+  input.onkeydown = event => {
+    if (event.key === 'Escape') toggle.click();
+    if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    index = Math.min(entries.length, Math.max(0, index + (event.key === 'ArrowUp' ? -1 : 1)));
+    input.value = entries[index] ?? '';
+  };
+  function log(text) {
+    const line = document.createElement('div');
+    line.textContent = text;
+    out.append(line);
+    while (out.childElementCount > 80) out.firstElementChild.remove();
+    out.scrollTop = out.scrollHeight;
+  }
+  $('#commandForm').onsubmit = async event => {
+    event.preventDefault();
+    const line = input.value.trim();
+    if (!line || input.disabled) return;
+    entries.push(line);
+    index = entries.length;
+    input.value = '';
+    if (line === 'clear') { out.replaceChildren(); return; }
+    log('› ' + line);
+    input.disabled = true;
+    try {
+      await saveRequest;
+      const result = await (await api('/desktop/console', 'POST', { line, job: job?.id ?? null })).json();
+      log(typeof result === 'string' ? result : JSON.stringify(result, null, 2).slice(0, 24000));
+    } catch (error) {
+      log(error.message);
+    } finally {
+      input.disabled = false;
+      if (!panel.hidden) input.focus();
+    }
+  };
+}
+
+async function desktopMcp(action) {
+  const info = await (await api('/desktop/mcp/' + action, 'POST')).json();
+  const text = 'Step2URDF · Streamable HTTP\n' + info.url + '\nAuthorization: Bearer ' + info.token;
+  if (dialog.open) dialog.close();
+  modal('桌面 MCP', '<div class="dialog-body"><p class="subtle">' +
+    (info.running ? '仅在本机运行。连接信息含访问凭据，请妥善保管。' :
+      '允许本机 AI 客户端操作当前工程。关闭窗口时服务自动停止。') + '</p>' +
+    (info.running ? '<textarea class="mcp-copy" readonly>' + esc(text) + '</textarea>' : '') +
+    '<div class="dialog-actions"><button id="mcpToggle" class="button secondary">' +
+    (info.running ? '停止 MCP' : '启动 MCP') + '</button>' +
+    (info.running ? '<button id="mcpCopy" class="button primary">复制连接信息</button>' : '') + '</div></div>');
+  $('#mcpToggle').onclick = async event => {
+    event.currentTarget.disabled = true;
+    try { await desktopMcp(info.running ? 'stop' : 'start'); }
+    catch (error) { $('#mcpToggle').disabled = false; toast(error.message, true); }
+  };
+  if (info.running) $('#mcpCopy').onclick = async () => toast(await copyText(text) ? '已复制' : '复制失败');
 }
